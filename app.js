@@ -1,7 +1,7 @@
 import { SECOES, ICONES, LOCAIS, GRUPOS, UNIDADES } from './catalog.js';
 import { FIREBASE_CONFIG, CASA_ID } from './config.js';
 
-const VERSAO = '1.0.0';
+const VERSAO = '1.2.0';
 const FB = 'https://www.gstatic.com/firebasejs/13.4.0/';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -31,8 +31,8 @@ const fmtData = v => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(v || ''); retur
 const diasAte = v => { const d = dataVal(v); return d ? Math.round((d - hoje()) / 864e5) : null; };
 
 // ---------------- Camada de dados (Firebase ou modo local) ----------------
-const COLS = ['lista', 'catalogo', 'listas', 'despensa', 'compras', 'config'];
-const S = { user: null, tab: 'lista', online: true, data: Object.fromEntries(COLS.map(c => [c, []])), ui: { lista: 'principal', secao: 'todas', busca: '', dFiltro: 'todos', dLocal: 'todos', dBusca: '', cBusca: '', cModo: 'compras', agrupar: true } };
+const COLS = ['lista', 'catalogo', 'listas', 'despensa', 'compras', 'config', 'perfis', 'mercado'];
+const S = { user: null, tab: 'lista', online: true, data: Object.fromEntries(COLS.map(c => [c, []])), chat: JSON.parse(localStorage.getItem('chat') || '[]'), ui: { lista: 'principal', secao: 'todas', busca: '', dFiltro: 'todos', dLocal: 'todos', dBusca: '', cBusca: '', cModo: 'compras', agrupar: true } };
 let DB = null;
 
 async function iniciarFirebase() {
@@ -75,7 +75,7 @@ function iniciarLocal() {
   const write = (c, o) => { localStorage.setItem(K + c, JSON.stringify(o)); emit(c); ch?.postMessage(c); };
   const emit = c => (subs[c] || []).forEach(cb => cb(Object.entries(read(c)).map(([id, v]) => ({ id, ...v })), { hasPendingWrites: false, fromCache: false }));
   ch && (ch.onmessage = e => emit(e.data));
-  const user = { displayName: 'Modo local', email: 'local' };
+  const user = { displayName: 'Modo local', email: 'local', uid: 'local' };
   return {
     local: true,
     login: async () => { }, logout: async () => { },
@@ -163,8 +163,9 @@ async function gemini(prompt, dataUrls) {
   return JSON.parse(txt.replace(/^```json|```$/g, '').trim());
 }
 const P_PRODUTO = `Você lê fotos de embalagens de produtos de mercado brasileiros (pode haver frente e verso). Responda SOMENTE JSON:
-{"produto": "nome genérico em português (ex.: Feijão carioca)", "marca": "", "categoria": "uma de: Despensa, Geladeira, Freezer, Hortifruti, Proteínas, Mercearia e outros, Bebidas, Lavanderia, Cozinha, Banheiro, Limpeza geral, Cabelos, Corpo, Higiene bucal, Cuidados pessoais", "grupo": "Alimentação | Limpeza | Higiene pessoal", "quantidade": número do peso/volume líquido por embalagem, "unidade": "g|kg|ml|L|un", "validade": "AAAA-MM-DD ou AAAA-MM se só mês/ano; vazio se não estiver legível", "local": "Armário|Geladeira|Freezer", "obs": "observações curtas, ex. dúvida em algum dígito"}
-Regras: NÃO invente. Se a validade não estiver legível, deixe "". Datas impressas como DD/MM/AA → 20AA. "VAL", "BB", "VENCE", "Válido até" indicam validade; "FAB" é fabricação (ignore).`;
+{"produto": "nome genérico em português (ex.: Feijão carioca)", "marca": "", "categoria": "uma de: Despensa, Geladeira, Freezer, Hortifruti, Proteínas, Mercearia e outros, Bebidas, Lavanderia, Cozinha, Banheiro, Limpeza geral, Cabelos, Corpo, Higiene bucal, Cuidados pessoais", "grupo": "Alimentação | Limpeza | Higiene pessoal", "quantidade": número do peso/volume líquido por embalagem, "unidade": "g|kg|ml|L|un", "validade": "AAAA-MM-DD ou AAAA-MM se só mês/ano; vazio se não estiver legível", "local": "Armário|Geladeira|Freezer", "obs": "observações curtas, ex. dúvida em algum dígito",
+ "nutricao": {"porcao": porção da tabela em g ou ml, "base": "g ou ml", "kcal": por 100 g/ml, "carb": g/100, "acucares": g/100, "prot": g/100, "gord": g/100, "gordSat": g/100, "fibra": g/100, "sodio": mg/100} ou null se a tabela nutricional não aparecer}
+Regras: NÃO invente. Na tabela nutricional use a coluna "100 g"/"100 ml"; se só houver a coluna da porção, converta para 100 (valor ÷ porção × 100). Campo ilegível = null. Se a validade não estiver legível, deixe "". Datas impressas como DD/MM/AA → 20AA. "VAL", "BB", "VENCE", "Válido até" indicam validade; "FAB" é fabricação (ignore).`;
 const P_NOTA = `Você lê fotos de cupons fiscais (NFC-e) de supermercados brasileiros. Responda SOMENTE JSON:
 {"mercado": "nome fantasia ou razão social", "data": "AAAA-MM-DD", "total": valor pago final, "desconto": desconto total ou 0, "itens": [{"nomeNota": "descrição como impressa", "produto": "nome genérico legível em português (ex.: Manteiga Italac 500 g)", "qtd": número, "un": "un|kg|g|L", "precoUnit": número, "total": valor do item, "desconto": desconto do item ou 0, "secao": "hortifruti|padaria|carnes|frios|mercearia|temperos|congelados|bebidas|limpeza|higiene|outros"}]}
 Regras: NÃO invente. Use ponto decimal. Se um valor estiver ilegível, use null.`;
@@ -195,8 +196,8 @@ function vLista() {
   const cat = catalogoTodo();
   const tile = (i, on) => `<button class="tile ${on ? 'on' : ''}" data-act="tog" data-n="${esc(i.nome)}" data-i="${esc(i.icone)}" data-s="${esc(i.secao)}">
       <span class="e">${i.icone}</span><span class="n">${esc(i.nome)}</span>${on && i.spec ? `<span class="s">${esc(i.spec)}</span>` : ''}${on && i.desp ? '<span class="flag">🥫</span>' : ''}</button>`;
-  let html = `<div class="chips">${listasTodas().map(l => `<button class="chip ${l.id === lid ? 'on' : ''}" data-act="lista" data-id="${l.id}">${l.icone || '📝'} ${esc(l.nome)}${ativosDa(l.id).length ? ` · ${ativosDa(l.id).length}` : ''}</button>`).join('')}<button class="chip" data-act="novaLista">＋ Lista</button></div>
-  <input class="search" id="busca" placeholder="Buscar ou adicionar item…" value="${esc(S.ui.busca)}" autocomplete="off">`;
+  let html = `${'<!--HEAD-->'}<div class="chips">${listasTodas().map(l => `<button class="chip ${l.id === lid ? 'on' : ''}" data-act="lista" data-id="${l.id}">${l.icone || '📝'} ${esc(l.nome)}${ativosDa(l.id).length ? ` · ${ativosDa(l.id).length}` : ''}</button>`).join('')}<button class="chip" data-act="novaLista">＋ Lista</button></div>
+  <input class="search" id="busca" placeholder="Buscar ou adicionar item…" value="${esc(S.ui.busca)}" autocomplete="off" autocorrect="off" enterkeyhint="go">${'<!--BODY-->'}`;
   if (busca) {
     const achados = cat.filter(i => norm(i.nome).includes(busca)).slice(0, 40);
     const exato = cat.some(i => norm(i.nome) === busca);
@@ -208,7 +209,7 @@ function vLista() {
     else if (S.ui.agrupar) {
       SECOES.forEach(s => { const it = ativos.filter(a => (a.secao || 'outros') === s.id); if (it.length) html += `<div class="small mute" style="margin:8px 2px 4px">${s.icone} ${s.nome}</div><div class="grid">${it.map(a => tile(a, true)).join('')}</div>`; });
     } else html += `<div class="grid">${ativos.map(a => tile(a, true)).join('')}</div>`;
-    html += `<p class="small mute" style="margin:6px 2px">Toque = comprado/remover · Segure = quantidade/observação</p>`;
+    html += `<p class="small mute" style="margin:6px 2px">Toque = comprado/remover · Segure = quantidade/observação</p>${ativos.length && S.ui.lista === 'principal' ? `<button class="btn sec" style="width:100%" data-act="mercado">🛒 Estou no mercado</button>` : ''}`;
     const rec = JSON.parse(localStorage.getItem('recentes') || '[]').filter(r => !aSet.has(norm(r.nome)));
     if (rec.length) html += `<h2>Recentes</h2><div class="grid">${rec.slice(0, 8).map(r => tile(r, false)).join('')}</div>`;
     const sec = S.ui.secao;
@@ -294,7 +295,7 @@ function vDespensa() {
     <button class="kpi ${f === 'venc' ? 'on' : ''}" data-act="dF" data-id="venc"><b style="color:var(--red)">${cnt('venc')}</b><span>Vencidos</span></button>
     <button class="kpi ${f === 'prox' ? 'on' : ''}" data-act="dF" data-id="prox"><b style="color:var(--amb)">${cnt('prox')}</b><span>Vencendo</span></button>
     <button class="kpi ${f === 'baixo' ? 'on' : ''}" data-act="dF" data-id="baixo"><b style="color:var(--blu)">${cnt('baixo')}</b><span>Baixo</span></button></div>
-  <input class="search" id="dBusca" placeholder="Buscar na despensa…" value="${esc(S.ui.dBusca)}">
+  ${'<!--HEAD-->'}<input class="search" id="dBusca" placeholder="Buscar na despensa…" value="${esc(S.ui.dBusca)}" autocomplete="off">${'<!--BODY-->'}
   <div class="chips"><button class="chip ${loc === 'todos' ? 'on' : ''}" data-act="dL" data-id="todos">Todos os locais</button>${locais.map(l => `<button class="chip ${loc === l ? 'on' : ''}" data-act="dL" data-id="${esc(l)}">${esc(l)}</button>`).join('')}<button class="chip ${f === 'desc' ? 'on' : ''}" data-act="dF" data-id="desc">🗑️ Descartados (${cnt('desc')})</button></div>
   <p class="small mute" style="margin:0 2px 8px">Aviso de vencimento: ${avisoDias()} dias antes · mudar em Mais</p>
   <div class="list">`;
@@ -332,6 +333,7 @@ function formDespensa(d = {}, titulo = 'Novo produto') {
     <div class="two"><label class="f"><span>Preço pago (R$)</span><input id="preco" inputmode="decimal" value="${esc(d.preco ?? '')}"></label>
       <label class="f"><span>Data da compra</span><input id="dataCompra" type="date" value="${esc(d.dataCompra || '')}"></label></div>
     <label class="f"><span>Consumo semanal (opcional)</span><input id="consumoSemanal" value="${esc(d.consumoSemanal ?? '')}" placeholder="ex.: 250 g"></label>
+    ${blocoNutri(d.nutricao)}
     <label class="f"><span>Observações</span><textarea id="obs" rows="2">${esc(d.obs || '')}</textarea></label>
     <button class="btn" style="width:100%" id="salvar">Salvar</button>
     ${d.id ? `<div class="row" style="margin-top:8px"><button class="btn sec grow" id="lista">🛒 Pôr na lista</button><button class="btn ghost grow" id="descartar">${d.descartado ? '↩️ Restaurar' : '🗑️ Descartar'}</button><button class="btn red" id="apagar">Apagar</button></div>
@@ -340,6 +342,7 @@ function formDespensa(d = {}, titulo = 'Novo produto') {
     let estado = d.estado || 'fechado', thumb = d.thumb || null;
     $('#estado', b).onclick = e => { const x = e.target.closest('button'); if (!x) return; estado = x.dataset.v; b.querySelectorAll('#estado button').forEach(y => y.classList.toggle('on', y === x)); $('#pctBox', b).classList.toggle('hide', estado !== 'aberto'); };
     $('#pct', b).oninput = e => $('#pctV', b).textContent = e.target.value;
+    montarNutri(b);
     $('#grupo', b).onchange = e => { $('#categoria', b).innerHTML = GRUPOS[e.target.value].map(c => `<option>${c}</option>`).join(''); };
     $('#foto', b) && ($('#foto', b).onclick = async () => {
       const fs = await escolherFoto(true); if (!fs.length) return;
@@ -355,6 +358,7 @@ function formDespensa(d = {}, titulo = 'Novo produto') {
         if (r.local && LOCAIS.includes(r.local)) $('#local', b).value = r.local;
         if (r.grupo && GRUPOS[r.grupo]) { $('#grupo', b).value = r.grupo; $('#grupo', b).onchange({ target: $('#grupo', b) }); }
         if (r.categoria) $('#categoria', b).value = r.categoria;
+        if (r.nutricao) preencherNutri(b, r.nutricao);
         if (r.obs) put('obs', ($('#obs', b).value ? $('#obs', b).value + ' ' : '') + r.obs);
         $('#lendo', b).innerHTML = r.validade ? '✅ Lido. Confira os campos.' : '⚠️ Lido, mas a validade não ficou legível — preencha à mão.';
       } catch (e) { $('#lendo', b).innerHTML = '⚠️ ' + esc(e.message); }
@@ -364,6 +368,7 @@ function formDespensa(d = {}, titulo = 'Novo produto') {
       if (!v('produto')) { toast('Informe o produto'); return; }
       const dados = { produto: v('produto'), marca: v('marca'), validade: v('validade'), quantidade: num(v('quantidade')), unidade: v('unidade'), qtdEmb: num(v('qtdEmb')) ?? 1, estado, pct: estado === 'aberto' ? Number($('#pct', b).value) : null, local: v('local'), grupo: v('grupo'), categoria: v('categoria'), estoqueMin: num(v('estoqueMin')), preco: num(v('preco')), dataCompra: v('dataCompra'), consumoSemanal: v('consumoSemanal'), obs: v('obs') };
       if (thumb) dados.thumb = thumb;
+      dados.nutricao = lerNutri(b);
       if (d.id) await DB.set('despensa', d.id, dados); else await DB.add('despensa', dados);
       close(); toast('Salvo');
     };
@@ -408,15 +413,19 @@ function historicoPrecos() {
   });
   return h;
 }
-function selo(pu, h) {
-  if (!h || h.pts.length < 2) return '';
-  const r = pu / h.media;
+// Compara o preço com a média das OUTRAS compras do mesmo produto (±5% = "na média")
+function selo(pu, h, compraId) {
+  if (!h) return '';
+  const outros = h.pts.filter(p => p.compraId !== compraId);
+  if (!outros.length || (!compraId && h.pts.length < 2)) return '';
+  const media = outros.reduce((a, p) => a + p.pu, 0) / outros.length;
+  const r = pu / media;
   return r > 1.05 ? `<span class="badge b-red">acima da média</span>` : r < 0.95 ? `<span class="badge b-grn">abaixo da média</span>` : `<span class="badge b-gry">na média</span>`;
 }
 function vCompras() {
   const modo = S.ui.cModo, b = norm(S.ui.cBusca);
-  let html = `<div class="seg" style="margin-bottom:10px"><button data-act="cModo" data-id="compras" class="${modo === 'compras' ? 'on' : ''}">Compras</button><button data-act="cModo" data-id="precos" class="${modo === 'precos' ? 'on' : ''}">Preços por produto</button></div>
-    <input class="search" id="cBusca" placeholder="${modo === 'compras' ? 'Buscar produto, mercado ou data…' : 'Buscar produto…'}" value="${esc(S.ui.cBusca)}" style="margin-bottom:10px">`;
+  let html = `<button class="btn" style="width:100%;margin-bottom:10px" data-act="mercado">🛒 ${sessao() ? 'Continuar compra no mercado (' + (sessao().itens || []).length + ' itens)' : 'Modo mercado — estou comprando agora'}</button><div class="seg" style="margin-bottom:10px"><button data-act="cModo" data-id="compras" class="${modo === 'compras' ? 'on' : ''}">Compras</button><button data-act="cModo" data-id="precos" class="${modo === 'precos' ? 'on' : ''}">Preços por produto</button></div>
+    ${'<!--HEAD-->'}<input class="search" id="cBusca" autocomplete="off" placeholder="${modo === 'compras' ? 'Buscar produto, mercado ou data…' : 'Buscar produto…'}" value="${esc(S.ui.cBusca)}" style="margin-bottom:10px">${'<!--BODY-->'}`;
   const H = historicoPrecos();
   if (modo === 'compras') {
     const cs = [...S.data.compras].sort((a, c) => (c.data || '').localeCompare(a.data || ''))
@@ -430,7 +439,7 @@ function vCompras() {
   } else {
     const ps = Object.values(H).filter(x => !b || norm(x.nome).includes(b)).sort((a, c) => a.nome.localeCompare(c.nome));
     if (!ps.length) html += `<div class="empty">Sem histórico ainda.</div>`;
-    else html += `<table class="t"><tr><th>Produto</th><th class="n">Último</th><th class="n">Média</th><th class="n">Mín–Máx</th></tr>${ps.map(x => `<tr data-act="pVer" data-k="${esc(norm(x.nome))}"><td>${esc(x.nome)}<div class="small mute">${x.pts.length}× · ${esc(x.ult.mercado || '')}</div></td><td class="n">${brl(x.ult.pu)}<br>${selo(x.ult.pu, x)}</td><td class="n">${brl(x.media)}</td><td class="n small">${brl(x.min)}<br>${brl(x.max)}</td></tr>`).join('')}</table>
+    else html += `<table class="t"><tr><th>Produto</th><th class="n">Último</th><th class="n">Média</th><th class="n">Mín–Máx</th></tr>${ps.map(x => `<tr data-act="pVer" data-k="${esc(norm(x.nome))}"><td>${esc(x.nome)}<div class="small mute">${x.pts.length}× · ${esc(x.ult.mercado || '')}</div></td><td class="n">${brl(x.ult.pu)}<br><span class="ref small">${refKg(x.nome, x.ult.pu, x.un)}</span><br>${selo(x.ult.pu, x, x.ult.compraId)}</td><td class="n">${brl(x.media)}</td><td class="n small">${brl(x.min)}<br>${brl(x.max)}</td></tr>`).join('')}</table>
       <p class="small mute">Preço unitário já com desconto do item. Toque para ver o histórico.</p>`;
   }
   return html;
@@ -444,7 +453,8 @@ function verCompra(id) {
   const c = S.data.compras.find(x => x.id === id); if (!c) return;
   const H = historicoPrecos();
   sheet(`🧾 ${esc(c.mercado || '')}`, `<p class="mute" style="margin-top:0">${fmtData(c.data)} · total ${brl(c.total)}${c.desconto ? ` · desconto ${brl(c.desconto)}` : ''}${c._por ? ' · registrado por ' + esc(c._por) : ''}</p>
-    <table class="t"><tr><th>Item</th><th class="n">Qtd</th><th class="n">Total</th></tr>${(c.itens || []).map(i => { const pu = i.total != null && i.qtd ? (i.total - (i.desconto || 0)) / i.qtd : i.precoUnit; return `<tr><td>${esc(i.produto || i.nomeNota)}${i.produto && i.nomeNota && i.produto !== i.nomeNota ? `<div class="small mute">${esc(i.nomeNota)}</div>` : ''}${selo(pu, H[norm(i.produto || i.nomeNota)])}</td><td class="n">${esc(i.qtd ?? '')} ${esc(i.un || '')}</td><td class="n">${brl(i.total)}${i.desconto ? `<div class="small" style="color:var(--pri)">−${brl(i.desconto)}</div>` : ''}</td></tr>`; }).join('')}</table>
+    <table class="t"><tr><th>Item</th><th class="n">Qtd</th><th class="n">Total</th><th class="n ref">R$/kg·L</th></tr>${(c.itens || []).map(i => { const pu = i.total != null && i.qtd ? (i.total - (i.desconto || 0)) / i.qtd : i.precoUnit; return `<tr><td>${esc(i.produto || i.nomeNota)}${i.produto && i.nomeNota && i.produto !== i.nomeNota ? `<div class="small mute">${esc(i.nomeNota)}</div>` : ''}${selo(pu, H[norm(i.produto || i.nomeNota)], c.id)}</td><td class="n">${esc(i.qtd ?? '')} ${esc(i.un || '')}</td><td class="n">${brl(i.total)}${i.desconto ? `<div class="small" style="color:var(--pri)">−${brl(i.desconto)}</div>` : ''}</td><td class="n ref">${refKg(i.produto || i.nomeNota, pu, i.un)}</td></tr>`; }).join('')}</table>
+    <p class="small mute"><span class="ref">R$/kg·L</span> é só referência para comparar (regra de 3 com o peso/volume do nome do produto) — não é valor gasto. Preço já com desconto.</p>
     ${c.obs ? `<p class="small mute">${esc(c.obs)}</p>` : ''}
     <div class="row wrap" style="margin-top:10px">${c.notaId ? `<button class="btn sec" id="nota">📷 Ver nota</button>` : ''}<button class="btn sec" id="desp">🥫 Levar itens p/ despensa</button><button class="btn ghost" id="ed">Editar</button><button class="btn red" id="del">Apagar</button></div>`, (b, close) => {
     $('#nota', b) && ($('#nota', b).onclick = () => verNota(c.notaId));
@@ -519,7 +529,9 @@ function vMais() {
   const g = cfg().geral || {}, p = cfg().privado || {};
   const opts = [[180, '6 meses'], [90, '3 meses'], [30, '1 mês'], [10, '10 dias']];
   const custom = !opts.some(([d]) => d === avisoDias());
-  return `<h2>Ferramentas</h2>
+  return `${vPerfis()}
+  <h2>Ferramentas</h2>
+  ${vCalcCompra()}
   <div class="card"><h3>➗ Comparar preços (regra de 3)</h3>
     <div class="small mute" style="margin-bottom:6px">Qual sai mais barato por kg / L / unidade?</div>
     ${['A', 'B'].map(x => `<div class="three" style="margin-bottom:6px"><input id="p${x}" inputmode="decimal" placeholder="Preço ${x} (R$)" class="search"><input id="q${x}" inputmode="decimal" placeholder="Qtd ${x}" class="search"><select id="u${x}" class="search"><option>g</option><option>kg</option><option>ml</option><option>L</option><option>un</option></select></div>`).join('')}
@@ -533,8 +545,8 @@ function vMais() {
   <div class="card"><h3>⏰ Avisar vencimento com antecedência de</h3>
     <div class="seg wrap" id="aviso">${opts.map(([d, t]) => `<button data-v="${d}" class="${avisoDias() === d ? 'on' : ''}">${t}</button>`).join('')}<button data-v="custom" class="${custom ? 'on' : ''}">Outro</button></div>
     <label class="f ${custom ? '' : 'hide'}" id="avisoBox" style="margin-top:8px"><span>Número de dias</span><input id="avisoN" inputmode="numeric" value="${avisoDias()}"></label></div>
-  <div class="card"><h3>📷 Leitura de fotos (Gemini)</h3>
-    <p class="small mute" style="margin-top:0">Chave gratuita em <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. Fica guardada no banco da casa (só vocês dois acessam) e vale para os dois celulares.</p>
+  <div class="card"><h3 id="gemini">🤖 Chave da IA (Gemini) — fotos e assistente</h3>
+    <ol class="small" style="margin-top:0;padding-left:18px"><li>Abra <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> com sua conta Google pessoal.</li><li>Toque em <b>Create API key</b> (criar chave) e copie o código que começa com <b>AIza</b>.</li><li>Cole abaixo, toque em <b>Salvar</b> e depois em <b>Testar</b>.</li></ol><p class="small mute">A chave fica no banco da casa (só vocês dois acessam) e vale para os dois celulares — configure uma vez só.</p>
     <label class="f"><span>Chave da API</span><input id="gk" type="password" value="${esc(p.geminiKey || '')}" placeholder="AIza…"></label>
     <label class="f"><span>Modelo (opcional — vazio = escolher automaticamente o Flash mais novo)</span><input id="gm" value="${esc(p.geminiModelo || '')}" placeholder="automático"></label>
     <div class="row"><button class="btn sec" id="gSalvar">Salvar</button><button class="btn ghost" id="gTestar">Testar</button><span class="small mute" id="gRes"></span></div></div>
@@ -545,6 +557,7 @@ function vMais() {
     <p class="small mute">Versão ${VERSAO}</p></div>`;
 }
 function montarMais(v) {
+  montarPerfis(v); montarCalcCompra(v);
   const cmp = () => {
     const f = u => ({ g: 1000, kg: 1, ml: 1000, L: 1, un: 1 }[u]);
     const r = ['A', 'B'].map(x => { const p = num($('#p' + x).value), q = num($('#q' + x).value), u = $('#u' + x).value; return p && q ? { p: p / q * f(u), base: ['g', 'kg'].includes(u) ? 'kg' : ['ml', 'L'].includes(u) ? 'L' : 'un' } : null; });
@@ -586,29 +599,52 @@ async function galeria() {
 }
 
 // ---------------- Render e eventos ----------------
-const TITULOS = { lista: 'Lista de compras', despensa: 'Despensa', compras: 'Compras e preços', mais: 'Mais' };
-function render() {
-  const v = $('#view'); const y = window.scrollY;
-  const ativo = document.activeElement?.id; const pos = document.activeElement?.selectionStart;
-  $('#ttl').textContent = TITULOS[S.tab];
-  v.innerHTML = S.tab === 'lista' ? vLista() : S.tab === 'despensa' ? vDespensa() : S.tab === 'compras' ? vCompras() : vMais();
-  if (S.tab === 'mais') montarMais(v);
+const TITULOS = { lista: 'Lista de compras', despensa: 'Despensa', compras: 'Compras e preços', ia: 'Assistente', mais: 'Mais' };
+function htmlDaAba() { return S.tab === 'lista' ? vLista() : S.tab === 'despensa' ? vDespensa() : S.tab === 'compras' ? vCompras() : S.tab === 'ia' ? vIA() : vMais(); }
+function partes(html) {
+  const i = html.indexOf('<!--HEAD-->'), j = html.indexOf('<!--BODY-->');
+  return i < 0 || j < 0 ? null : { pre: html.slice(0, i), head: html.slice(i, j), body: html.slice(j) };
+}
+function atualizarSelos() {
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === S.tab));
   const nA = contagemAlertas(), nL = ativosDa('principal').length;
   const dot = (t, n) => { const b = $(`#nav [data-tab="${t}"]`); b.querySelector('.dot')?.remove(); if (n) b.insertAdjacentHTML('beforeend', `<span class="dot">${n}</span>`); };
   dot('despensa', nA); dot('lista', nL);
-  if (ativo && $('#' + ativo)) { const el = $('#' + ativo); el.focus(); try { el.setSelectionRange(pos, pos); } catch { } }
+}
+function render() {
+  const v = $('#view'); const y = window.scrollY;
+  $('#ttl').textContent = TITULOS[S.tab];
+  const html = htmlDaAba(), p = partes(html);
+  v.innerHTML = p ? `<div id="vPre">${p.pre}</div><div id="vHead">${p.head}</div><div id="vBody">${p.body}</div>` : html;
+  if (S.tab === 'mais') montarMais(v);
+  if (S.tab === 'ia') montarIA(v);
+  atualizarSelos();
   window.scrollTo(0, y);
 }
-let renderPend = false;
-const agendar = () => { if (renderPend) return; renderPend = true; requestAnimationFrame(() => { renderPend = false; const f = document.activeElement; if (S.tab === 'mais' && f && f.closest && f.closest('#view') && /INPUT|SELECT/.test(f.tagName)) return; render(); }); };
+// Atualiza só o conteúdo abaixo/acima do campo de busca, sem recriar o campo (evita perder letras ao digitar)
+function renderParcial() {
+  const p = partes(htmlDaAba());
+  if (!p || !$('#vBody') || !$('#vHead')) return render();
+  $('#vPre').innerHTML = p.pre; $('#vBody').innerHTML = p.body; atualizarSelos();
+}
+let renderPend = false, renderAdiado = false;
+const digitando = () => { const f = document.activeElement; return f && f.closest && f.closest('#view') && /INPUT|TEXTAREA|SELECT/.test(f.tagName); };
+const agendar = () => {
+  if (renderPend) return; renderPend = true;
+  requestAnimationFrame(() => {
+    renderPend = false;
+    if (digitando()) { if (['mais', 'ia'].includes(S.tab)) { renderAdiado = true; return; } if (document.activeElement.closest('#vHead')) return renderParcial(); renderAdiado = true; return; }
+    render();
+  });
+};
+document.addEventListener('focusout', () => setTimeout(() => { if (renderAdiado && !digitando()) { renderAdiado = false; render(); } }, 150));
 
 function ligarEventos() {
   $('#nav').onclick = e => { const b = e.target.closest('button'); if (!b) return; S.tab = b.dataset.tab; window.scrollTo(0, 0); render(); };
   const v = $('#view');
   v.addEventListener('input', e => {
     const id = e.target.id; if (!['busca', 'dBusca', 'cBusca'].includes(id)) return;
-    S.ui[id] = e.target.value; render();
+    S.ui[id] = e.target.value; renderParcial();
   });
   v.addEventListener('keydown', e => { if (e.target.id === 'busca' && e.key === 'Enter' && S.ui.busca.trim()) { const cat = catalogoTodo(); const m = cat.find(i => norm(i.nome) === norm(S.ui.busca)); if (m) { alternar(m.nome, m.icone, m.secao); S.ui.busca = ''; } else novoItemCatalogo(S.ui.busca.trim()); } });
   // toque longo nos tiles ativos
@@ -640,6 +676,8 @@ function ligarEventos() {
     else if (a === 'cVer') verCompra(id);
     else if (a === 'pVer') verPreco(el.dataset.k);
     else if (a === 'galeria') galeria();
+    else if (a === 'perfilEdit') editarPerfil(id);
+    else if (a === 'mercado') modoMercado();
   });
 }
 
@@ -649,7 +687,7 @@ function assinar() {
   unsubs.forEach(u => typeof u === 'function' && u()); unsubs = [];
   let pend = 0;
   COLS.forEach(c => unsubs.push(DB.sub(c, (docs, meta) => {
-    S.data[c] = docs; agendar();
+    S.data[c] = docs; agendar(); if (c === 'mercado' || c === 'compras' || c === 'lista') S.mercadoHook?.();
     if (DB.local) setSync(false, 'modo local');
     else { pend = meta?.hasPendingWrites ? 1 : 0; setSync(navigator.onLine, !navigator.onLine ? 'offline · salva ao voltar' : meta?.fromCache ? 'sincronizando…' : pend ? 'enviando…' : 'em tempo real'); }
   }, err => {
@@ -675,3 +713,332 @@ window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferr
     if (u) { assinar(); render(); }
   });
 })();
+
+// ================= v1.1: nutrição, R$/kg, perfis, calculadora de compra, assistente =================
+const NUT = [['kcal', 'Energia', 'kcal'], ['carb', 'Carboidratos', 'g'], ['acucares', 'Açúcares', 'g'], ['prot', 'Proteínas', 'g'], ['gord', 'Gorduras totais', 'g'], ['gordSat', 'Gord. saturadas', 'g'], ['fibra', 'Fibras', 'g'], ['sodio', 'Sódio', 'mg']];
+const fmtN = (v, d = 1) => v == null || isNaN(v) ? '—' : Number(v).toLocaleString('pt-BR', { maximumFractionDigits: d });
+const meuPerfil = () => S.data.perfis.find(p => p.id === S.user?.uid) || null;
+
+function blocoNutri(n = {}) {
+  n = n || {};
+  return `<details class="card" style="padding:10px" ${n.prot != null || n.kcal != null ? 'open' : ''}><summary style="font-weight:600">🥗 Tabela nutricional <span class="small mute">(por 100 ${esc(n.base || 'g')})</span></summary>
+    <div class="three" style="margin-top:8px">${NUT.map(([k, t, u]) => `<label class="f"><span>${t} (${u})</span><input data-nut="${k}" inputmode="decimal" value="${esc(n[k] ?? '')}"></label>`).join('')}
+    <label class="f"><span>Base</span><select data-nut="base"><option ${n.base !== 'ml' ? 'selected' : ''}>g</option><option ${n.base === 'ml' ? 'selected' : ''}>ml</option></select></label></div>
+    <div class="small mute">Porção do rótulo: <input data-nut="porcao" inputmode="decimal" value="${esc(n.porcao ?? '')}" style="width:70px;border:1px solid var(--line);border-radius:8px;padding:4px"> ${esc(n.base || 'g')}</div>
+    <div style="margin-top:10px;background:var(--pril);border-radius:10px;padding:8px"><b class="small">Calculadora</b> — quanto vou consumir?
+      <div class="row" style="margin-top:6px"><input id="nQtd" inputmode="decimal" class="search" placeholder="ex.: 150" style="max-width:120px"><span class="small" id="nBase">${esc(n.base || 'g')}</span></div>
+      <div id="nRes" class="small" style="margin-top:6px"></div></div>
+    <p class="small mute" style="margin:6px 0 0">Valores do rótulo do produto (lidos por foto ou digitados). Confira com a embalagem.</p></details>`;
+}
+function lerNutri(b) {
+  const o = {}; let tem = false;
+  b.querySelectorAll('[data-nut]').forEach(x => { const k = x.dataset.nut; if (k === 'base') o.base = x.value; else { o[k] = num(x.value); if (o[k] != null && k !== 'porcao') tem = true; } });
+  return tem ? o : null;
+}
+function preencherNutri(b, n) {
+  b.querySelectorAll('[data-nut]').forEach(x => { const k = x.dataset.nut; if (n[k] != null && n[k] !== '') x.value = n[k]; });
+  b.querySelector('details')?.setAttribute('open', ''); calcNutri(b);
+}
+function calcNutri(b) {
+  const q = num($('#nQtd', b)?.value), n = lerNutri(b), res = $('#nRes', b); if (!res) return;
+  $('#nBase', b).textContent = n?.base || 'g';
+  if (!q || !n) { res.innerHTML = '<span class="mute">Digite a quantidade.</span>'; return; }
+  const p = meuPerfil()?.metas || {}, f = q / 100;
+  const meta = { kcal: p.kcal, carb: p.carb, prot: p.prot, gord: p.gord, fibra: p.fibra };
+  res.innerHTML = `<table class="t">${NUT.map(([k, t, u]) => n[k] == null ? '' : `<tr><td>${t}</td><td class="n"><b>${fmtN(n[k] * f, k === 'sodio' || k === 'kcal' ? 0 : 1)}</b> ${u}</td><td class="n mute">${meta[k] ? fmtN(n[k] * f / meta[k] * 100, 0) + '% da sua meta' : ''}</td></tr>`).join('')}</table>`;
+}
+function montarNutri(b) { b.addEventListener('input', e => { if (e.target.matches('[data-nut], #nQtd')) calcNutri(b); }); calcNutri(b); }
+
+// R$/kg ou R$/L de referência (regra de 3 com o tamanho escrito no nome)
+function tamanhoDe(nome) {
+  const m = /(\d+(?:[.,]\d+)?)\s*(kg|g|gr|ml|l|lt)\b/i.exec(String(nome || '').replace(/(\d),(\d)/g, '$1.$2'));
+  if (!m) return null;
+  const v = parseFloat(m[1]), u = m[2].toLowerCase();
+  return u === 'kg' ? { q: v, b: 'kg' } : (u === 'g' || u === 'gr') ? { q: v / 1000, b: 'kg' } : u === 'ml' ? { q: v / 1000, b: 'L' } : { q: v, b: 'L' };
+}
+function refKg(nome, pu, un) {
+  if (pu == null) return '—';
+  if (un === 'kg') return `${brl(pu)}/kg`;
+  if (un === 'L') return `${brl(pu)}/L`;
+  const t = tamanhoDe(nome); return t && t.q ? `${brl(pu / t.q)}/${t.b}` : '—';
+}
+
+// ---------- Perfis ----------
+const ATIV = [[1.2, 'Sedentário'], [1.375, 'Leve (1–3x/sem)'], [1.55, 'Moderado (3–5x/sem)'], [1.725, 'Intenso (6–7x/sem)'], [1.9, 'Muito intenso']];
+function sugerirMetas(p) {
+  const w = num(p.peso), h = num(p.altura), a = num(p.idade); if (!w || !h || !a || !p.sexo) return null;
+  const tmb = 10 * w + 6.25 * h - 5 * a + (p.sexo === 'M' ? 5 : -161); // Mifflin-St Jeor (1990)
+  const kcal = Math.round(tmb * (num(p.atividade) || 1.2));
+  const prot = Math.round(w * (num(p.protKg) || 0.8)); // RDA 0,8 g/kg (IOM/DRI)
+  const gord = Math.round(kcal * 0.30 / 9);              // dentro da faixa 20–35% (AMDR, IOM 2005)
+  const carb = Math.round((kcal - prot * 4 - gord * 9) / 4);
+  const fibra = Math.round(kcal / 1000 * 14);            // 14 g/1000 kcal (IOM)
+  return { kcal, prot, carb, gord, fibra, tmb: Math.round(tmb) };
+}
+function vPerfis() {
+  const ps = S.data.perfis;
+  const eu = meuPerfil();
+  return `<h2>Perfis</h2>${!eu ? `<div class="alert">Você ainda não tem perfil. <button class="btn sm" data-act="perfilEdit" data-id="${esc(S.user?.uid)}">Criar meu perfil</button></div>` : ''}
+  ${ps.map(p => { const m = p.metas || {}; return `<div class="card row" data-act="perfilEdit" data-id="${esc(p.id)}" style="cursor:pointer">
+    ${p.foto ? `<img src="${esc(p.foto)}" referrerpolicy="no-referrer" class="thumb" style="border-radius:50%">` : `<div class="e" style="font-size:30px">🙂</div>`}
+    <div class="grow"><b>${esc(p.nome || p.email)}</b>${p.id === S.user?.uid ? ' <span class="badge b-grn">você</span>' : ''}
+    <div class="small mute">${m.kcal ? `${fmtN(m.kcal, 0)} kcal · P ${fmtN(m.prot, 0)} g · C ${fmtN(m.carb, 0)} g · G ${fmtN(m.gord, 0)} g · Fibra ${fmtN(m.fibra, 0)} g /dia` : 'metas diárias não definidas'}</div></div><span>›</span></div>`; }).join('')}`;
+}
+function montarPerfis(v) { }
+function editarPerfil(id) {
+  const souEu = id === S.user?.uid;
+  const p = S.data.perfis.find(x => x.id === id) || { nome: S.user?.displayName || '', email: S.user?.email || '', foto: S.user?.photoURL || '', metas: {} };
+  const m = p.metas || {};
+  sheet(souEu ? 'Meu perfil' : 'Perfil de ' + esc(p.nome), `
+    <div class="row" style="margin-bottom:10px">${p.foto ? `<img src="${esc(p.foto)}" referrerpolicy="no-referrer" class="thumb" style="border-radius:50%;width:64px;height:64px">` : '<div style="font-size:48px">🙂</div>'}
+      <div class="grow">${souEu ? `<button class="btn ghost sm" id="fotoG">Usar foto do Google</button>` : ''}<div class="small mute">${esc(p.email || '')}</div></div></div>
+    <label class="f"><span>Nome</span><input id="nome" value="${esc(p.nome || '')}"></label>
+    <div class="three"><label class="f"><span>Sexo</span><select id="sexo"><option value="">—</option><option value="M" ${p.sexo === 'M' ? 'selected' : ''}>Masculino</option><option value="F" ${p.sexo === 'F' ? 'selected' : ''}>Feminino</option></select></label>
+      <label class="f"><span>Idade</span><input id="idade" inputmode="numeric" value="${esc(p.idade ?? '')}"></label>
+      <label class="f"><span>Peso (kg)</span><input id="peso" inputmode="decimal" value="${esc(p.peso ?? '')}"></label></div>
+    <div class="two"><label class="f"><span>Altura (cm)</span><input id="altura" inputmode="numeric" value="${esc(p.altura ?? '')}"></label>
+      <label class="f"><span>Atividade física</span><select id="atividade">${ATIV.map(([f, t]) => `<option value="${f}" ${num(p.atividade) === f ? 'selected' : ''}>${t}</option>`).join('')}</select></label></div>
+    <label class="f"><span>Proteína (g por kg de peso/dia) — 0,8 é a recomendação mínima para adultos (RDA); valores maiores são comuns para quem treina</span><input id="protKg" inputmode="decimal" value="${esc(p.protKg ?? 0.8)}"></label>
+    <button class="btn sec" style="width:100%;margin-bottom:10px" id="sug">Calcular sugestão de metas</button>
+    <div id="sugRes" class="small mute"></div>
+    <h2>Metas diárias</h2>
+    <div class="three">${[['kcal', 'kcal'], ['prot', 'Proteína (g)'], ['carb', 'Carboidrato (g)'], ['gord', 'Gordura (g)'], ['fibra', 'Fibra (g)']].map(([k, t]) => `<label class="f"><span>${t}</span><input data-meta="${k}" inputmode="decimal" value="${esc(m[k] ?? '')}"></label>`).join('')}</div>
+    <p class="small mute">Base do cálculo: gasto basal pela equação de Mifflin-St Jeor × fator de atividade; proteína pelo g/kg informado; gordura 30% das kcal e carboidrato o restante (dentro das faixas 20–35% e 45–65% do IOM/DRI); fibra 14 g/1000 kcal. São estimativas populacionais — ajuste com nutricionista se tiver orientação individual.</p>
+    <button class="btn" style="width:100%" id="ok">Salvar perfil</button>`, (b, close) => {
+    let foto = p.foto || '';
+    $('#fotoG', b) && ($('#fotoG', b).onclick = () => { foto = S.user?.photoURL || ''; b.querySelector('.thumb, div[style*="font-size:48px"]').outerHTML = foto ? `<img src="${esc(foto)}" referrerpolicy="no-referrer" class="thumb" style="border-radius:50%;width:64px;height:64px">` : '<div>Sem foto na conta Google</div>'; });
+    const ler = () => ({ nome: $('#nome', b).value.trim(), sexo: $('#sexo', b).value, idade: num($('#idade', b).value), peso: num($('#peso', b).value), altura: num($('#altura', b).value), atividade: num($('#atividade', b).value), protKg: num($('#protKg', b).value) });
+    $('#sug', b).onclick = () => {
+      const r = sugerirMetas(ler()); if (!r) { $('#sugRes', b).textContent = 'Preencha sexo, idade, peso e altura.'; return; }
+      Object.entries(r).forEach(([k, v]) => { const i = b.querySelector(`[data-meta="${k}"]`); if (i) i.value = v; });
+      $('#sugRes', b).innerHTML = `Gasto basal estimado: <b>${r.tmb} kcal</b> · gasto diário: <b>${r.kcal} kcal</b>. Metas preenchidas abaixo — pode editar.`;
+    };
+    $('#ok', b).onclick = async () => {
+      const metas = {}; b.querySelectorAll('[data-meta]').forEach(x => metas[x.dataset.meta] = num(x.value));
+      await DB.set('perfis', id, { ...ler(), metas, foto, email: p.email || (souEu ? S.user?.email : '') }); close(); toast('Perfil salvo');
+    };
+  });
+}
+
+// ---------- Calculadora: quanto comprar ----------
+// Proteína/100 g crua: TACO 4ª ed. (NEPA/UNICAMP). Fator de cocção: medido por vocês (peso pronto ÷ peso cru).
+const ALIM_REF = [
+  { id: 'patinho', nome: 'Carne bovina, patinho s/ gordura, crua (TACO)', prot: 21.7, kcal: 133 },
+  { id: 'frango', nome: 'Frango, peito s/ pele, cru (TACO)', prot: 21.5 }
+];
+function alimentosCalc() {
+  const desp = S.data.despensa.filter(d => !d.descartado && d.nutricao?.prot != null).map(d => ({ id: 'd:' + d.id, nome: `${d.produto}${d.marca ? ' · ' + d.marca : ''} (rótulo)`, prot: d.nutricao.prot, kcal: d.nutricao.kcal }));
+  return [...ALIM_REF, ...desp, { id: 'outro', nome: 'Outro (digitar valores)', prot: null }];
+}
+function vCalcCompra() {
+  const al = alimentosCalc();
+  return `<div class="card"><h3>🥩 Quanto comprar?</h3>
+    <label class="f"><span>Alimento</span><select id="ccAl">${al.map(a => `<option value="${esc(a.id)}">${esc(a.nome)}</option>`).join('')}</select></label>
+    <div class="two"><label class="f"><span>Proteína por 100 g cru</span><input id="ccProt" inputmode="decimal"></label><label class="f"><span>Dias</span><input id="ccDias" inputmode="numeric" value="10"></label></div>
+    <span class="small mute">Para quem</span><div class="chips" id="ccPes">${S.data.perfis.map(p => `<label class="chip"><input type="checkbox" value="${esc(p.id)}" checked> ${esc((p.nome || p.email || '').split(' ')[0])}${p.metas?.prot ? ` (${fmtN(p.metas.prot, 0)} g/dia)` : ' (sem meta)'}</label>`).join('') || '<span class="small mute">Crie os perfis acima para usar as metas.</span>'}</div>
+    <div class="seg" id="ccModo" style="margin:6px 0 8px"><button data-v="meta" class="on">Pela meta de proteína</button><button data-v="porcao">Pela porção no prato</button></div>
+    <div id="ccMeta"><label class="f"><span>Quanto da proteína diária virá deste alimento? (%) — você define</span><input id="ccPct" inputmode="numeric" value="40"></label></div>
+    <div id="ccPor" class="hide"><div class="two"><label class="f"><span>Porção pronta por refeição (g)</span><input id="ccPorc" inputmode="numeric" placeholder="ex.: 120"></label><label class="f"><span>Refeições/dia com ele</span><input id="ccRef" inputmode="numeric" value="1"></label></div></div>
+    <label class="f"><span>Fator de cocção (peso pronto ÷ peso cru) — <a href="#" id="ccMedir">medir</a></span><input id="ccIC" inputmode="decimal" placeholder="ex.: medido em casa"></label>
+    <div id="ccRes" class="alert" style="background:var(--pril);color:var(--ink)">Preencha os campos.</div>
+    <p class="small mute" style="margin:0">Proteína de referência: Tabela TACO 4ª ed. (NEPA/UNICAMP) ou rótulo do produto. O fator de cocção muda com corte, método e ponto — por isso é medido por vocês e fica salvo por alimento.</p></div>`;
+}
+function montarCalcCompra(v) {
+  const ics = cfg().ic || {};
+  let modo = 'meta';
+  const setAl = () => { const a = alimentosCalc().find(x => x.id === $('#ccAl').value); $('#ccProt').value = a?.prot ?? ''; $('#ccIC').value = ics[$('#ccAl').value] ?? ''; calc(); };
+  const calc = () => {
+    const prot = num($('#ccProt').value), dias = num($('#ccDias').value) || 0, ic = num($('#ccIC').value);
+    const pes = [...v.querySelectorAll('#ccPes input:checked')].map(x => S.data.perfis.find(p => p.id === x.value)).filter(Boolean);
+    let cru = null, explic = '';
+    if (modo === 'meta') {
+      const pct = (num($('#ccPct').value) || 0) / 100;
+      const sem = pes.filter(p => !p.metas?.prot);
+      if (!prot) return $('#ccRes').innerHTML = 'Informe a proteína por 100 g.';
+      if (!pes.length || sem.length) return $('#ccRes').innerHTML = sem.length ? `Defina a meta de proteína no perfil de ${sem.map(p => esc(p.nome)).join(', ')}.` : 'Selecione ao menos uma pessoa.';
+      const protTot = pes.reduce((a, p) => a + p.metas.prot, 0) * pct * dias;
+      cru = protTot / (prot / 100);
+      explic = `${fmtN(protTot, 0)} g de proteína (${pes.map(p => fmtN(p.metas.prot, 0)).join(' + ')} g/dia × ${fmtN(pct * 100, 0)}% × ${dias} dias) ÷ ${fmtN(prot)} g/100 g`;
+    } else {
+      const porc = num($('#ccPorc').value), ref = num($('#ccRef').value) || 1, n = pes.length || 1;
+      if (!porc) return $('#ccRes').innerHTML = 'Informe a porção pronta.';
+      if (!ic) return $('#ccRes').innerHTML = 'Para calcular pela porção pronta, informe o fator de cocção (use “medir”).';
+      const pronto = porc * ref * dias * n; cru = pronto / ic;
+      explic = `${fmtN(pronto, 0)} g prontos (${porc} g × ${ref} × ${dias} dias × ${n} pessoa${n > 1 ? 's' : ''}) ÷ fator ${fmtN(ic, 2)}`;
+    }
+    $('#ccRes').innerHTML = `Comprar cerca de <b style="font-size:18px">${fmtN(cru / 1000, 2)} kg</b> crus${ic && modo === 'meta' ? ` · rende ~${fmtN(cru * ic / 1000, 2)} kg pronto` : ''}<div class="small mute" style="margin-top:4px">${explic}</div>`;
+  };
+  $('#ccAl').onchange = setAl;
+  $('#ccModo').onclick = e => { const x = e.target.closest('button'); if (!x) return; modo = x.dataset.v; v.querySelectorAll('#ccModo button').forEach(y => y.classList.toggle('on', y === x)); $('#ccMeta').classList.toggle('hide', modo !== 'meta'); $('#ccPor').classList.toggle('hide', modo !== 'porcao'); calc(); };
+  ['#ccProt', '#ccDias', '#ccPct', '#ccPorc', '#ccRef'].forEach(s => $(s).oninput = calc);
+  $('#ccPes').onchange = calc;
+  $('#ccIC').onchange = async () => { const k = $('#ccAl').value, x = num($('#ccIC').value); await DB.set('config', 'ic', { [k]: x }); calc(); };
+  $('#ccIC').oninput = calc;
+  $('#ccMedir').onclick = e => {
+    e.preventDefault();
+    sheet('Medir o fator de cocção', `<p class="small mute" style="margin-top:0">Na próxima vez que preparar: pese a carne <b>crua e limpa</b> e depois <b>pronta</b>. O fator fica salvo para este alimento.</p>
+      <div class="two"><label class="f"><span>Peso cru (g)</span><input id="mc" inputmode="decimal"></label><label class="f"><span>Peso pronto (g)</span><input id="mp" inputmode="decimal"></label></div><div id="mr" class="small"></div><button class="btn" style="width:100%" id="ok">Usar este fator</button>`, (b, close) => {
+      const r = () => { const c = num($('#mc', b).value), p = num($('#mp', b).value); $('#mr', b).textContent = c && p ? `Fator = ${fmtN(p / c, 2)} (perde ${fmtN((1 - p / c) * 100, 0)}% do peso)` : ''; return c && p ? +(p / c).toFixed(3) : null; };
+      b.oninput = r;
+      $('#ok', b).onclick = async () => { const f = r(); if (!f) return; await DB.set('config', 'ic', { [$('#ccAl').value]: f }); $('#ccIC').value = f; close(); calc(); };
+    });
+  };
+  setAl();
+}
+
+// ---------- Assistente (Gemini) ----------
+function contextoCasa() {
+  const perf = S.data.perfis.map(p => ({ nome: p.nome, sexo: p.sexo, idade: p.idade, peso: p.peso, altura: p.altura, metas: p.metas }));
+  const desp = S.data.despensa.filter(d => !d.descartado).map(d => ({ produto: d.produto, marca: d.marca, qtd: d.quantidade, un: d.unidade, emb: d.qtdEmb, estado: d.estado, pct: d.pct, validade: d.validade, status: statusDe(d).t, nutricao100: d.nutricao || undefined }));
+  const H = historicoPrecos();
+  const precos = Object.values(H).slice(0, 80).map(x => ({ produto: x.nome, ultimo: +x.ult.pu.toFixed(2), media: +x.media.toFixed(2), mercado: x.ult.mercado, refKgL: refKg(x.nome, x.ult.pu, x.un) }));
+  const lista = ativosDa('principal').map(i => i.nome + (i.spec ? ` (${i.spec})` : ''));
+  return JSON.stringify({ hoje: iso(new Date()), usuarioAtual: S.user?.displayName, perfis: perf, fatoresCoccaoMedidos: cfg().ic || {}, referenciasTACO: ALIM_REF, despensa: desp, precos, listaDeCompras: lista });
+}
+const SISTEMA = `Você é o assistente da casa de Matheus e Maria Júlia (app "Despensa Lagares"). Responda em português do Brasil, de forma curta e prática (listas e números).
+Foco: compras, despensa, validade, preços, nutrição e quantidades a comprar.
+Regras: 1) Use primeiro os DADOS DA CASA (JSON abaixo): perfis e metas, despensa, rótulos nutricionais, preços e fatores de cocção medidos. 2) Para valores fora dos dados, use tabelas de referência reconhecidas (TACO/UNICAMP, TBCA/USP, DRI/IOM) e diga a fonte. 3) Nunca invente números: se não tiver certeza, diga claramente que é estimativa ou que não sabe e o que medir/conferir. 4) Mostre a conta (regra de 3) quando calcular quantidades. 5) Fator de cocção: use o medido pela casa; se não houver, avise que é estimativa genérica e sugira medir (peso pronto ÷ peso cru). 6) Não dê orientação médica individual; para dietas específicas, sugira nutricionista.`;
+function md(t) {
+  return esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/^#{1,4}\s*(.+)$/gm, '<b>$1</b>').replace(/^\s*[-*]\s+(.+)$/gm, '• $1').replace(/\n/g, '<br>');
+}
+function vIA() {
+  const tem = !!cfg().privado?.geminiKey;
+  const msgs = S.chat;
+  return `${tem ? '' : `<div class="alert">Para usar o assistente, configure a chave do Gemini em <b>Mais → Chave da IA</b>.</div>`}
+  <div id="chat" class="list">${msgs.length ? msgs.map(m => `<div class="card" style="${m.role === 'user' ? 'background:var(--pril);margin-left:15%' : 'margin-right:5%'}">${m.role === 'user' ? esc(m.text) : md(m.text)}</div>`).join('') : `<div class="empty">Pergunte sobre compras, despensa, nutrição ou quantidades.<br><br>${['Quanto patinho comprar para 10 dias para nós dois?', 'O que vence nos próximos 30 dias e que receita dá para fazer?', 'Qual produto ficou mais caro que a média?', 'Monte uma lista de compras para a semana com base na despensa'].map(q => `<button class="chip" data-q="${esc(q)}" style="margin:3px;white-space:normal;text-align:left">${esc(q)}</button>`).join('')}</div>`}</div>
+  <div style="position:sticky;bottom:calc(70px + env(safe-area-inset-bottom));background:var(--bg);padding:8px 0">
+    <div class="row"><textarea id="pergunta" class="search grow" rows="2" placeholder="Sua pergunta…"></textarea><button class="btn" id="enviar">Enviar</button></div>
+    ${msgs.length ? '<button class="btn ghost sm" id="limpar" style="margin-top:6px">Limpar conversa</button>' : ''}</div>`;
+}
+function montarIA(v) {
+  const enviar = async (q) => {
+    q = (q || $('#pergunta').value).trim(); if (!q) return;
+    S.chat.push({ role: 'user', text: q }); S.chat.push({ role: 'model', text: '⏳ pensando…' }); render();
+    try {
+      const key = cfg().privado?.geminiKey; if (!key) throw new Error('Configure a chave do Gemini em Mais → Chave da IA.');
+      const model = await modeloGemini(key);
+      const contents = S.chat.slice(0, -1).slice(-12).map(m => ({ role: m.role, parts: [{ text: m.text }] }));
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: SISTEMA + '\n\nDADOS DA CASA:\n' + contextoCasa() }] }, contents, generationConfig: { temperature: 0.3 } })
+      });
+      const j = await r.json(); if (j.error) throw new Error(j.error.message);
+      S.chat[S.chat.length - 1].text = j.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '(sem resposta)';
+    } catch (e) { S.chat[S.chat.length - 1].text = '⚠️ ' + e.message; }
+    localStorage.setItem('chat', JSON.stringify(S.chat.slice(-30))); render();
+    window.scrollTo(0, document.body.scrollHeight);
+  };
+  $('#enviar').onclick = () => enviar();
+  $('#pergunta').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); enviar(); } };
+  v.querySelectorAll('[data-q]').forEach(b => b.onclick = () => enviar(b.dataset.q));
+  $('#limpar') && ($('#limpar').onclick = () => { S.chat = []; localStorage.removeItem('chat'); render(); });
+}
+
+// ================= v1.2: Modo mercado =================
+const P_GONDOLA = `Foto tirada no supermercado: pode ser a embalagem do produto e/ou a etiqueta de preço da gôndola. Responda SOMENTE JSON:
+{"produto": "nome genérico + marca + tamanho, ex.: Feijão carioca Camil 1 kg", "preco": preço unitário à vista em reais ou null, "precoPromo": preço promocional/clube ou null, "precoKg": preço por kg/L da etiqueta ou null, "un": "un ou kg", "secao": "hortifruti|padaria|carnes|frios|mercearia|temperos|congelados|bebidas|limpeza|higiene|outros"}
+Regras: NÃO invente; valor ilegível = null.`;
+function buscarHistorico(q) {
+  const H = historicoPrecos(); const t = norm(q).split(/[^a-z0-9]+/).filter(x => x.length >= 3);
+  if (!t.length) return [];
+  return Object.values(H).map(x => { const n = norm(x.nome); const ok = t.filter(w => n.includes(w)).length; return { x, sc: ok / t.length }; })
+    .filter(o => o.sc >= 0.5).sort((a, b) => b.sc - a.sc || b.x.pts.length - a.x.pts.length).slice(0, 4).map(o => o.x);
+}
+function painelHistorico(nome, preco) {
+  const ms = buscarHistorico(nome);
+  if (!nome || nome.length < 3) return '';
+  if (!ms.length) return `<div class="small mute">Sem histórico de preço para “${esc(nome)}” ainda — esta compra vai criar o primeiro registro.</div>`;
+  return ms.map((x, i) => {
+    const min = x.pts.reduce((a, p) => p.pu < a.pu ? p : a), max = x.pts.reduce((a, p) => p.pu > a.pu ? p : a);
+    let verd = '';
+    if (preco && i === 0) {
+      const d = preco - x.media, dm = preco - min.pu;
+      verd = `<div style="margin-top:4px">${Math.abs(d) / x.media <= 0.05 ? '<span class="badge b-gry">na média</span>' : d < 0 ? `<span class="badge b-grn">${brl(-d)} abaixo da média</span>` : `<span class="badge b-red">${brl(d)} acima da média</span>`}
+        ${dm > 0.005 ? `<span class="small">Já pagaram <b>${brl(dm)} a menos</b> (${esc(min.mercado || '')}, ${fmtData(min.data)})</span>` : '<span class="badge b-grn">menor preço registrado</span>'}</div>`;
+    }
+    return `<div class="card" style="padding:8px;margin-bottom:6px${i ? ';opacity:.8' : ''}"><b class="small">${esc(x.nome)}</b> <span class="small mute">${x.pts.length} registro(s)</span>
+      <div class="small" style="margin-top:3px">Último <b>${brl(x.ult.pu)}</b> (${esc(x.ult.mercado || '')}, ${fmtData(x.ult.data)}) · Média <b>${brl(x.media)}</b><br>
+      🟢 Menor <b>${brl(min.pu)}</b> — ${esc(min.mercado || '')}, ${fmtData(min.data)} · 🔴 Maior <b>${brl(max.pu)}</b> — ${esc(max.mercado || '')}, ${fmtData(max.data)}
+      <span class="ref"> · ${refKg(x.nome, x.ult.pu, x.un)}</span></div>${verd}</div>`;
+  }).join('');
+}
+const sessao = () => S.data.mercado.find(d => d.id === 'sessao') || null;
+async function salvarSessao(dados) { await DB.set('mercado', 'sessao', dados); }
+
+function modoMercado() {
+  const ses = sessao() || { mercado: '', inicio: iso(new Date()), itens: [] };
+  if (!sessao()) salvarSessao(ses);
+  const mercados = [...new Set(S.data.compras.map(c => c.mercado).filter(Boolean))];
+  const close = sheet('🛒 Modo mercado', `
+    <label class="f"><span>Mercado</span><input id="mmMerc" list="mmMercs" value="${esc(ses.mercado)}" placeholder="ex.: Max Atacadista" autocomplete="off"></label>
+    <datalist id="mmMercs">${mercados.map(m => `<option value="${esc(m)}">`).join('')}</datalist>
+    <div class="card" style="padding:10px">
+      <div class="row"><input id="mmProd" class="search grow" placeholder="Produto (ex.: patinho, Camil 1 kg)…" autocomplete="off" autocorrect="off"><button class="btn sec" id="mmFoto" title="Ler foto do produto ou da etiqueta">📷</button></div>
+      <div class="three" style="margin-top:6px"><input id="mmQtd" class="search" inputmode="decimal" placeholder="Qtd" value="1"><select id="mmUn" class="search"><option>un</option><option>kg</option></select><input id="mmPreco" class="search" inputmode="decimal" placeholder="Preço un. R$"></div>
+      <div id="mmLendo" class="small mute hide"></div>
+      <div id="mmHist" style="margin-top:8px"></div>
+      <button class="btn" style="width:100%;margin-top:6px" id="mmAdd">＋ Pôr no carrinho</button>
+    </div>
+    <div id="mmCorpo"></div>
+    <div class="row" style="margin-top:10px"><button class="btn grow" id="mmFim">✅ Finalizar compra</button><button class="btn red" id="mmCanc">Descartar</button></div>
+    <p class="small mute">O carrinho é salvo na nuvem enquanto você compra (dá para fechar e voltar, e a Maria Júlia vê em tempo real).</p>`, (b, closeSheet) => {
+    let secao = 'mercearia';
+    const corpo = () => {
+      const s = sessao() || ses; const itens = s.itens || [];
+      const tot = itens.reduce((a, i) => a + (i.preco || 0) * (i.qtd || 1), 0);
+      const naLista = ativosDa('principal').filter(l => !itens.some(i => i.listaId === l.id));
+      $('#mmCorpo', b).innerHTML = `
+        ${naLista.length ? `<h2>Da lista (${naLista.length})</h2><div class="chips" style="flex-wrap:wrap">${naLista.map(l => `<button class="chip" data-mml="${esc(l.id)}">${l.icone} ${esc(l.nome)}${l.spec ? ' · ' + esc(l.spec) : ''}</button>`).join('')}</div>` : ''}
+        <h2 class="row"><span class="grow">Carrinho (${itens.length})</span><b style="font-size:17px;color:var(--ink)">${brl(tot)}</b></h2>
+        ${itens.length ? itens.map((i, n) => { const h = buscarHistorico(i.produto)[0]; const d = h && i.preco ? i.preco - h.media : null;
+          return `<div class="it" style="display:flex;gap:8px;align-items:center;background:#fff;border-radius:12px;padding:8px;margin-bottom:6px"><div class="grow"><b>${esc(i.produto)}</b><div class="small mute">${esc(i.qtd)} ${esc(i.un)} × ${brl(i.preco)} = <b>${brl((i.preco || 0) * (i.qtd || 1))}</b> <span class="ref">${refKg(i.produto, i.preco, i.un)}</span></div>
+          ${d == null ? '' : Math.abs(d) / h.media <= 0.05 ? '<span class="badge b-gry">na média</span>' : d < 0 ? `<span class="badge b-grn">${brl(-d)} abaixo da média</span>` : `<span class="badge b-red">${brl(d)} acima da média</span>`}</div><button class="x" data-mmrm="${n}">✕</button></div>`; }).join('') : '<div class="empty">Carrinho vazio.</div>'}`;
+    };
+    S.mercadoHook = () => { if (b.isConnected) corpo(); else S.mercadoHook = null; };
+    corpo();
+    const hist = () => { $('#mmHist', b).innerHTML = painelHistorico($('#mmProd', b).value.trim(), num($('#mmPreco', b).value)); };
+    let tmo; $('#mmProd', b).oninput = () => { const el = $('#mmProd', b), lid = el.dataset.lista; if (lid) { const it = S.data.lista.find(x => x.id === lid); if (!it || !norm(el.value).startsWith(norm(it.nome).slice(0, 4))) delete el.dataset.lista; } clearTimeout(tmo); tmo = setTimeout(hist, 250); };
+    $('#mmPreco', b).oninput = hist;
+    $('#mmMerc', b).onchange = () => salvarSessao({ ...(sessao() || ses), mercado: $('#mmMerc', b).value.trim() });
+    b.addEventListener('click', async e => {
+      const l = e.target.closest('[data-mml]'), rm = e.target.closest('[data-mmrm]');
+      if (l) { const it = S.data.lista.find(x => x.id === l.dataset.mml); if (!it) return; $('#mmProd', b).value = it.nome + (it.spec ? ' ' + it.spec : ''); $('#mmProd', b).dataset.lista = it.id; secao = it.secao || secao; hist(); $('#mmPreco', b).focus(); }
+      if (rm) { const s = sessao() || ses; const itens = [...(s.itens || [])]; itens.splice(+rm.dataset.mmrm, 1); await salvarSessao({ ...s, itens }); }
+    });
+    $('#mmAdd', b).onclick = async () => {
+      const produto = $('#mmProd', b).value.trim(); if (!produto) return toast('Informe o produto');
+      const s = sessao() || ses;
+      const item = { produto, qtd: num($('#mmQtd', b).value) || 1, un: $('#mmUn', b).value, preco: num($('#mmPreco', b).value), secao, listaId: $('#mmProd', b).dataset.lista || null };
+      await salvarSessao({ ...s, mercado: $('#mmMerc', b).value.trim(), itens: [...(s.itens || []), item] });
+      $('#mmProd', b).value = ''; delete $('#mmProd', b).dataset.lista; $('#mmPreco', b).value = ''; $('#mmQtd', b).value = 1; $('#mmUn', b).value = 'un'; $('#mmHist', b).innerHTML = ''; secao = 'mercearia';
+    };
+    $('#mmFoto', b).onclick = async () => {
+      const fs = await escolherFoto(true); if (!fs.length) return;
+      const L = $('#mmLendo', b); L.classList.remove('hide'); L.innerHTML = '<span class="spin"></span> Lendo foto…';
+      try {
+        const urls = await Promise.all(fs.slice(0, 2).map(f => comprimir(f, 1400, 0.75)));
+        const r = await gemini(P_GONDOLA, urls);
+        if (r.produto) $('#mmProd', b).value = r.produto;
+        const p = r.precoPromo ?? r.preco; if (p != null) $('#mmPreco', b).value = p;
+        if (r.un === 'kg') $('#mmUn', b).value = 'kg'; if (r.secao) secao = r.secao;
+        L.innerHTML = `✅ Confira os campos.${r.precoPromo != null && r.preco != null ? ` Preço normal ${brl(r.preco)}, promoção ${brl(r.precoPromo)}.` : ''}${r.precoKg ? ` Etiqueta: ${brl(r.precoKg)}/kg.` : ''}`;
+        hist();
+      } catch (er) { L.innerHTML = '⚠️ ' + esc(er.message); }
+    };
+    $('#mmCanc', b).onclick = e => duploToque(e.target, async () => { await DB.del('mercado', 'sessao'); S.mercadoHook = null; closeSheet(); });
+    $('#mmFim', b).onclick = async () => {
+      const s = sessao() || ses; const itens = (s.itens || []);
+      if (!itens.length) return toast('Carrinho vazio');
+      const merc = $('#mmMerc', b).value.trim() || s.mercado || 'Mercado';
+      const compra = { mercado: merc, data: iso(new Date()), desconto: 0, obs: 'Registrada no modo mercado (preços de gôndola; confira com a nota).',
+        itens: itens.map(i => ({ produto: i.produto, nomeNota: i.produto, qtd: i.qtd, un: i.un, precoUnit: i.preco, total: i.preco != null ? +(i.preco * i.qtd).toFixed(2) : null, desconto: 0, secao: i.secao })) };
+      compra.total = +compra.itens.reduce((a, i) => a + (i.total || 0), 0).toFixed(2);
+      const id = await DB.add('compras', compra);
+      await DB.batch(itens.filter(i => i.listaId).map(i => ({ c: 'lista', id: i.listaId, del: true })));
+      await DB.del('mercado', 'sessao'); S.mercadoHook = null; closeSheet();
+      toast(`Compra salva: ${brl(compra.total)}`);
+      levarParaDespensa({ ...compra, id });
+    };
+  });
+  return close;
+}

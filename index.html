@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#1f6f54">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="Despensa">
+<meta name="apple-mobile-web-app-title" content="Lagares">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="./icon-192.png">
 <link rel="apple-touch-icon" href="./icon-180.png">
@@ -98,11 +98,14 @@ table.t td.n,table.t th.n{text-align:right;white-space:nowrap}
 .spin{display:inline-block;width:16px;height:16px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:s .8s linear infinite;vertical-align:-3px}
 @keyframes s{to{transform:rotate(360deg)}}
 .hide{display:none!important}
+.ref{color:var(--blu);font-style:italic}
+details summary{cursor:pointer}
+label.chip{display:inline-flex;gap:5px;align-items:center}
 </style>
 </head>
 <body>
 <div id="login" class="hide">
-  <div class="logo">🏡</div>
+  <img src="./icon-192.png" alt="" style="width:120px;height:120px;border-radius:28px">
   <h1 style="margin:0">Despensa Lagares</h1>
   <p class="mute" style="margin:0;max-width:320px">Lista de compras, despensa e preços — compartilhado em tempo real.</p>
   <button class="btn" id="btnLogin">Entrar com Google</button>
@@ -115,6 +118,7 @@ table.t td.n,table.t th.n{text-align:right;white-space:nowrap}
     <button data-tab="lista" class="on"><b>🛒</b>Lista</button>
     <button data-tab="despensa"><b>🥫</b>Despensa</button>
     <button data-tab="compras"><b>🧾</b>Compras</button>
+    <button data-tab="ia"><b>🤖</b>IA</button>
     <button data-tab="mais"><b>⚙️</b>Mais</button>
   </nav>
 </div>
