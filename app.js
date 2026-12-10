@@ -1,7 +1,7 @@
 import { SECOES, ICONES, LOCAIS, GRUPOS, UNIDADES } from './catalog.js';
 import { FIREBASE_CONFIG, CASA_ID } from './config.js';
 
-const VERSAO = '1.2.0';
+const VERSAO = '1.3.0';
 const FB = 'https://www.gstatic.com/firebasejs/13.4.0/';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -92,10 +92,11 @@ function iniciarLocal() {
 
 // ---------------- Utilidades de interface ----------------
 function toast(msg, ms = 2600) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t); setTimeout(() => t.remove(), ms); }
-function sheet(titulo, html, onMount) {
+function sheet(titulo, html, onMount, onClose) {
   const bg = document.createElement('div'); bg.className = 'sheet-bg';
   bg.innerHTML = `<div class="sheet"><div class="hd"><h3>${titulo}</h3><button class="x" data-close>✕</button></div><div class="bd">${html}</div></div>`;
-  const close = () => bg.remove();
+  let fechado = false;
+  const close = () => { if (fechado) return; fechado = true; bg.remove(); onClose?.(); };
   bg.addEventListener('click', e => { if (e.target === bg || e.target.closest('[data-close]')) close(); });
   document.body.appendChild(bg);
   onMount?.(bg.querySelector('.bd'), close);
@@ -110,25 +111,80 @@ function duploToque(btn, acao) {
 const cfg = () => Object.fromEntries(S.data.config.map(d => [d.id, d]));
 const avisoDias = () => num(cfg().geral?.avisoDias) ?? 30;
 
-// Imagem → JPEG comprimido (dataURL)
-function comprimir(file, max = 1400, q = 0.72) {
+// ---------------- Fotos: câmera, galeria e PDF ----------------
+const lerArquivo = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
+const ehPdf = f => f && (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || ''));
+function carregarImg(file) {
   return new Promise((res, rej) => {
     const img = new Image(); const url = URL.createObjectURL(file);
-    img.onload = () => {
-      const r = Math.min(1, max / Math.max(img.width, img.height));
-      const c = document.createElement('canvas'); c.width = Math.round(img.width * r); c.height = Math.round(img.height * r);
-      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
-      let out = c.toDataURL('image/jpeg', q);
-      while (out.length > 900000 && q > 0.3) { q -= 0.1; out = c.toDataURL('image/jpeg', q); }
-      res(out);
-    };
-    img.onerror = rej; img.src = url;
+    img.onload = () => { URL.revokeObjectURL(url); res(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('Não consegui abrir a imagem (formato não suportado?). Tente tirar a foto pelo app ou enviar um print/JPG.')); };
+    img.src = url;
   });
 }
-function escolherFoto(multiple = false) {
+// Imagem → JPEG (dataURL). maxW/maxH limitam cada lado; limite = tamanho máximo do texto base64.
+async function paraJpeg(file, { maxW = 1400, maxH = 1400, q = 0.75, limite = 900000 } = {}) {
+  const img = await carregarImg(file);
+  const r = Math.min(1, maxW / img.width, maxH / img.height);
+  const c = document.createElement('canvas'); c.width = Math.round(img.width * r); c.height = Math.round(img.height * r);
+  const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height);
+  let out = c.toDataURL('image/jpeg', q);
+  while (out.length > limite && q > 0.35) { q -= 0.1; out = c.toDataURL('image/jpeg', q); }
+  return out;
+}
+// compatibilidade com o código antigo (limita o maior lado)
+const comprimir = (file, max = 1400, q = 0.72) => paraJpeg(file, { maxW: max, maxH: max, q });
+// Nota para a IA: limita a LARGURA, não a altura — print comprido de nota continua legível.
+async function notaParaIA(file) {
+  if (ehPdf(file)) { if (file.size > 15e6) throw new Error('PDF grande demais (máx. 15 MB).'); return lerArquivo(file); }
+  return paraJpeg(file, { maxW: 1300, maxH: 9000, q: 0.82, limite: 6e6 });
+}
+// Nota para guardar: cada pedaço precisa caber num documento (≈1 MB). Print comprido vira várias fatias.
+async function notaParaGuardar(file) {
+  if (ehPdf(file)) { if (file.size > 650000) return []; return [await lerArquivo(file)]; }
+  const img = await carregarImg(file);
+  const r = Math.min(1, 1000 / img.width); const W = Math.round(img.width * r), H = Math.round(img.height * r);
+  const FAT = 1700, partes = [];
+  for (let y = 0; y < H; y += FAT) {
+    const h = Math.min(FAT, H - y); const c = document.createElement('canvas'); c.width = W; c.height = h;
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, W, h); x.drawImage(img, 0, -y, W, H);
+    let q = 0.72, out = c.toDataURL('image/jpeg', q);
+    while (out.length > 850000 && q > 0.35) { q -= 0.1; out = c.toDataURL('image/jpeg', q); }
+    partes.push(out);
+  }
+  return partes;
+}
+function abrirSeletor({ camera = false, multiple = false, accept = 'image/*' } = {}) {
   return new Promise(res => {
-    const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.multiple = multiple;
-    i.onchange = () => res([...i.files]); i.click();
+    const i = document.createElement('input'); i.type = 'file'; i.accept = accept; i.style.display = 'none';
+    if (camera) i.setAttribute('capture', 'environment'); else i.multiple = multiple;
+    let feito = false; const fim = fs => { if (feito) return; feito = true; i.remove(); res(fs); };
+    i.onchange = () => fim([...i.files]); i.addEventListener('cancel', () => fim([]));
+    document.body.appendChild(i); i.click();
+  });
+}
+// Escolha de fotos: câmera (uma por vez, dá para tirar várias) ou galeria (várias de uma vez).
+function obterFotos({ titulo = 'Foto', max = 4, pdf = false, dica = '', botao = 'Usar' } = {}) {
+  return new Promise(resolve => {
+    let fotos = [], entregue = false;
+    const entregar = fs => { if (entregue) return; entregue = true; resolve(fs); };
+    const close = sheet(titulo, `${dica ? `<p class="small mute" style="margin-top:0">${dica}</p>` : ''}
+      <div class="two"><button class="btn" id="fCam">📷 Tirar foto</button><button class="btn sec" id="fGal">🖼️ Galeria${pdf ? ' / PDF' : ''}</button></div>
+      <div id="fPrev" class="gal" style="margin-top:10px"></div>
+      <button class="btn" style="width:100%;margin-top:10px" id="fOk" disabled>${botao}</button>`, b => {
+      const desenha = () => {
+        $('#fPrev', b).innerHTML = fotos.map((f, n) => `<figure style="position:relative">${ehPdf(f) ? `<div style="height:130px;display:flex;align-items:center;justify-content:center;font-size:40px">📄</div>` : `<img src="${URL.createObjectURL(f)}">`}<figcaption>${n + 1}${ehPdf(f) ? ' · ' + esc(f.name) : ''}</figcaption><button class="x" data-frm="${n}" style="position:absolute;top:4px;right:4px">✕</button></figure>`).join('');
+        $('#fOk', b).disabled = !fotos.length;
+        $('#fOk', b).textContent = fotos.length ? `${botao} (${fotos.length} ${fotos.length > 1 ? 'arquivos' : 'arquivo'})` : botao;
+        const cheio = fotos.length >= max; $('#fCam', b).disabled = cheio; $('#fGal', b).disabled = cheio;
+        if (max > 1 && fotos.length && !cheio) $('#fCam', b).textContent = '📷 Mais uma foto';
+      };
+      const add = fs => { if (!fs.length) return; fotos = [...fotos, ...fs].slice(0, max); if (max === 1) { entregar(fotos); close(); return; } desenha(); };
+      $('#fCam', b).onclick = async () => add(await abrirSeletor({ camera: true }));
+      $('#fGal', b).onclick = async () => add(await abrirSeletor({ multiple: max > 1, accept: pdf ? 'image/*,application/pdf' : 'image/*' }));
+      $('#fPrev', b).onclick = e => { const x = e.target.closest('[data-frm]'); if (x) { fotos.splice(+x.dataset.frm, 1); desenha(); } };
+      $('#fOk', b).onclick = () => { entregar(fotos); close(); };
+    }, () => entregar([]));
   });
 }
 
@@ -148,27 +204,63 @@ async function modeloGemini(key) {
   } catch { modeloCache = 'gemini-flash-latest'; }
   return modeloCache;
 }
-async function gemini(prompt, dataUrls) {
+const espera = ms => new Promise(r => setTimeout(r, ms));
+function lerJSON(txt) {
+  const t = String(txt || '').replace(/```(?:json)?/g, '').trim();
+  try { return JSON.parse(t); } catch { }
+  const i = t.indexOf('{'), j = t.lastIndexOf('}');
+  if (i >= 0 && j > i) return JSON.parse(t.slice(i, j + 1));
+  throw new Error('sem JSON');
+}
+function erroAmigavel(e, model) {
+  const c = e.code, m = e.message || '';
+  if (c === 429 || /quota|RESOURCE_EXHAUSTED/i.test(m)) return `Limite gratuito do Gemini atingido agora (${model}). Espere 1 minuto e tente de novo.`;
+  if (c === 503 || c === 500 || /overloaded|UNAVAILABLE/i.test(m)) return 'O Gemini está sobrecarregado neste momento. Tente de novo em alguns segundos.';
+  if (/API key not valid|API_KEY_INVALID/i.test(m)) return 'A chave do Gemini é inválida. Confira em Mais → Chave da IA.';
+  if (e.parse) return 'A IA respondeu fora do formato esperado. Tente de novo; se repetir, tire a foto mais de perto e com boa luz.';
+  if (e.tokens) return 'A nota é longa demais para uma leitura só. Envie em 2 partes (duas fotos ou dois prints).';
+  if (/Failed to fetch|NetworkError|network/i.test(m)) return 'Sem internet para falar com o Gemini. Confira a conexão.';
+  return `Gemini (${model}): ${m}`;
+}
+// dataUrls podem ser imagens (JPEG) ou PDF. Tenta de novo quando o Gemini está ocupado e troca de modelo se preciso.
+async function gemini(prompt, dataUrls, { maxTokens = 16384 } = {}) {
   const key = cfg().privado?.geminiKey;
-  if (!key) throw new Error('Configure a chave do Gemini em Mais → Configurações.');
-  const model = await modeloGemini(key);
-  const parts = [{ text: prompt }, ...dataUrls.map(u => ({ inline_data: { mime_type: 'image/jpeg', data: u.split(',')[1] } }))];
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.1 } })
-  });
-  const j = await r.json();
-  if (j.error) throw new Error(`Gemini (${model}): ${j.error.message}`);
-  const txt = j.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
-  return JSON.parse(txt.replace(/^```json|```$/g, '').trim());
+  if (!key) throw new Error('Configure a chave do Gemini em Mais → Chave da IA.');
+  const principal = await modeloGemini(key);
+  const modelos = [...new Set([principal, 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-flash-lite-latest'])];
+  const parts = [{ text: prompt }, ...dataUrls.map(u => { const m = /^data:([^;]+);base64,/.exec(u); return { inline_data: { mime_type: m ? m[1] : 'image/jpeg', data: u.slice(u.indexOf(',') + 1) } }; })];
+  const body = JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.1, maxOutputTokens: maxTokens } });
+  let ultimo = null, modeloErro = principal;
+  for (const model of modelos.slice(0, 3)) {
+    for (let t = 0; t < 2; t++) {
+      try {
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+        const j = await r.json().catch(() => ({ error: { code: r.status, message: 'HTTP ' + r.status } }));
+        if (j.error) { const e = new Error(j.error.message || 'erro'); e.code = j.error.code || r.status; throw e; }
+        const cand = j.candidates?.[0];
+        if (!cand) { const e = new Error(j.promptFeedback?.blockReason ? 'imagem recusada (' + j.promptFeedback.blockReason + ')' : 'resposta vazia'); e.code = 0; throw e; }
+        const txt = cand.content?.parts?.map(p => p.text || '').join('') || '';
+        try { return lerJSON(txt); }
+        catch { const e = new Error('formato'); if (cand.finishReason === 'MAX_TOKENS') e.tokens = true; else e.parse = true; throw e; }
+      } catch (e) {
+        ultimo = e; modeloErro = model; console.warn('Gemini', model, e);
+        if (e.tokens || /API key|API_KEY/i.test(e.message)) throw new Error(erroAmigavel(e, model));
+        const temporario = [429, 500, 503, 504].includes(e.code) || e.parse || /Failed to fetch/i.test(e.message);
+        if (temporario && t === 0) { await espera(e.code === 429 ? 4000 : 1800); continue; }
+        if (e.code === 400 && !/model/i.test(e.message)) throw new Error(erroAmigavel(e, model));
+        break; // tenta o próximo modelo
+      }
+    }
+  }
+  throw new Error(erroAmigavel(ultimo || new Error('falha'), modeloErro));
 }
 const P_PRODUTO = `Você lê fotos de embalagens de produtos de mercado brasileiros (pode haver frente e verso). Responda SOMENTE JSON:
 {"produto": "nome genérico em português (ex.: Feijão carioca)", "marca": "", "categoria": "uma de: Despensa, Geladeira, Freezer, Hortifruti, Proteínas, Mercearia e outros, Bebidas, Lavanderia, Cozinha, Banheiro, Limpeza geral, Cabelos, Corpo, Higiene bucal, Cuidados pessoais", "grupo": "Alimentação | Limpeza | Higiene pessoal", "quantidade": número do peso/volume líquido por embalagem, "unidade": "g|kg|ml|L|un", "validade": "AAAA-MM-DD ou AAAA-MM se só mês/ano; vazio se não estiver legível", "local": "Armário|Geladeira|Freezer", "obs": "observações curtas, ex. dúvida em algum dígito",
  "nutricao": {"porcao": porção da tabela em g ou ml, "base": "g ou ml", "kcal": por 100 g/ml, "carb": g/100, "acucares": g/100, "prot": g/100, "gord": g/100, "gordSat": g/100, "fibra": g/100, "sodio": mg/100} ou null se a tabela nutricional não aparecer}
 Regras: NÃO invente. Na tabela nutricional use a coluna "100 g"/"100 ml"; se só houver a coluna da porção, converta para 100 (valor ÷ porção × 100). Campo ilegível = null. Se a validade não estiver legível, deixe "". Datas impressas como DD/MM/AA → 20AA. "VAL", "BB", "VENCE", "Válido até" indicam validade; "FAB" é fabricação (ignore).`;
-const P_NOTA = `Você lê fotos de cupons fiscais (NFC-e) de supermercados brasileiros. Responda SOMENTE JSON:
+const P_NOTA = `Você lê cupons fiscais (NFC-e) de supermercados brasileiros: foto, print de tela (pode ser bem comprido) ou PDF. Pode haver várias imagens da MESMA nota, em sequência (partes de cima para baixo); se um item aparecer repetido na emenda entre duas imagens, conte só uma vez. Itens iguais em linhas diferentes da nota são compras separadas: mantenha cada linha. Responda SOMENTE JSON:
 {"mercado": "nome fantasia ou razão social", "data": "AAAA-MM-DD", "total": valor pago final, "desconto": desconto total ou 0, "itens": [{"nomeNota": "descrição como impressa", "produto": "nome genérico legível em português (ex.: Manteiga Italac 500 g)", "qtd": número, "un": "un|kg|g|L", "precoUnit": número, "total": valor do item, "desconto": desconto do item ou 0, "secao": "hortifruti|padaria|carnes|frios|mercearia|temperos|congelados|bebidas|limpeza|higiene|outros"}]}
-Regras: NÃO invente. Use ponto decimal. Se um valor estiver ilegível, use null.`;
+Regras: NÃO invente. Use ponto decimal. "qtd" é a quantidade da linha (para itens pesados, em kg, ex.: 0.452). "precoUnit" é o valor unitário impresso (VL UNIT). Se um valor estiver ilegível, use null. Se a imagem não for uma nota fiscal, responda {"erro": "não é nota fiscal"}.`;
 
 // ---------------- Lista de compras ----------------
 function listasTodas() { return [{ id: 'principal', nome: 'Casa', icone: '🏡' }, ...S.data.listas.sort((a, b) => (a.nome || '').localeCompare(b.nome || ''))]; }
@@ -345,8 +437,8 @@ function formDespensa(d = {}, titulo = 'Novo produto') {
     montarNutri(b);
     $('#grupo', b).onchange = e => { $('#categoria', b).innerHTML = GRUPOS[e.target.value].map(c => `<option>${c}</option>`).join(''); };
     $('#foto', b) && ($('#foto', b).onclick = async () => {
-      const fs = await escolherFoto(true); if (!fs.length) return;
-      $('#lendo', b).classList.remove('hide');
+      const fs = await obterFotos({ titulo: 'Foto do produto', max: 3, dica: 'Tire a frente e o verso (validade e tabela nutricional). Até 3 fotos.', botao: 'Ler embalagem' }); if (!fs.length) return;
+      $('#lendo', b).classList.remove('hide'); $('#lendo', b).innerHTML = '<span class="spin"></span> Lendo a embalagem… confira os campos antes de salvar.';
       try {
         const urls = await Promise.all(fs.slice(0, 3).map(f => comprimir(f, 1400, 0.75)));
         thumb = await comprimir(fs[0], 160, 0.6);
@@ -405,7 +497,7 @@ function historicoPrecos() {
     const k = norm(i.produto || i.nomeNota); if (!k) return;
     const pu = i.precoUnitLiq ?? (i.total != null && i.qtd ? (i.total - (i.desconto || 0)) / i.qtd : i.precoUnit);
     if (pu == null) return;
-    (h[k] ||= { nome: i.produto || i.nomeNota, un: i.un, pts: [] }).pts.push({ data: c.data, mercado: c.mercado, pu, compraId: c.id });
+    (h[k] ||= { nome: i.produto || i.nomeNota, un: i.un, pts: [] }).pts.push({ data: c.data, mercado: c.mercado, pu, compraId: c.id, anotado: c.tipo === 'consulta' });
   }));
   Object.values(h).forEach(x => {
     x.pts.sort((a, b) => (a.data || '').localeCompare(b.data || ''));
@@ -424,30 +516,32 @@ function selo(pu, h, compraId) {
 }
 function vCompras() {
   const modo = S.ui.cModo, b = norm(S.ui.cBusca);
-  let html = `<button class="btn" style="width:100%;margin-bottom:10px" data-act="mercado">🛒 ${sessao() ? 'Continuar compra no mercado (' + (sessao().itens || []).length + ' itens)' : 'Modo mercado — estou comprando agora'}</button><div class="seg" style="margin-bottom:10px"><button data-act="cModo" data-id="compras" class="${modo === 'compras' ? 'on' : ''}">Compras</button><button data-act="cModo" data-id="precos" class="${modo === 'precos' ? 'on' : ''}">Preços por produto</button></div>
+  let html = `<button class="btn" style="width:100%;margin-bottom:8px" data-act="mercado">🛒 ${sessao() ? 'Continuar compra no mercado (' + (sessao().itens || []).length + ' itens)' : 'Modo mercado — estou comprando agora'}</button><button class="btn sec" style="width:100%;margin-bottom:10px" data-act="anotar">🏷️ Anotar preço (sem comprar)</button><div class="seg" style="margin-bottom:10px"><button data-act="cModo" data-id="compras" class="${modo === 'compras' ? 'on' : ''}">Compras</button><button data-act="cModo" data-id="precos" class="${modo === 'precos' ? 'on' : ''}">Preços por produto</button></div>
     ${'<!--HEAD-->'}<input class="search" id="cBusca" autocomplete="off" placeholder="${modo === 'compras' ? 'Buscar produto, mercado ou data…' : 'Buscar produto…'}" value="${esc(S.ui.cBusca)}" style="margin-bottom:10px">${'<!--BODY-->'}`;
   const H = historicoPrecos();
   if (modo === 'compras') {
-    const cs = [...S.data.compras].sort((a, c) => (c.data || '').localeCompare(a.data || ''))
+    const cs = comprasReais().sort((a, c) => (c.data || '').localeCompare(a.data || ''))
       .filter(c => !b || norm(`${c.mercado} ${fmtData(c.data)} ${(c.itens || []).map(i => i.produto + ' ' + i.nomeNota).join(' ')}`).includes(b));
     const mes = iso(new Date()).slice(0, 7);
-    const gastoMes = S.data.compras.filter(c => (c.data || '').startsWith(mes)).reduce((a, c) => a + (Number(c.total) || 0), 0);
-    html += `<div class="card row"><div class="grow"><div class="small mute">Gasto neste mês</div><b style="font-size:20px">${brl(gastoMes)}</b></div><div class="small mute">${S.data.compras.length} compras registradas</div></div><div class="list">`;
+    const gastoMes = comprasReais().filter(c => (c.data || '').startsWith(mes)).reduce((a, c) => a + (Number(c.total) || 0), 0);
+    html += `<div class="card row"><div class="grow"><div class="small mute">Gasto neste mês</div><b style="font-size:20px">${brl(gastoMes)}</b></div><div class="small mute" style="text-align:right">${comprasReais().length} compras<br>${S.data.compras.length - comprasReais().length} preços anotados</div></div><div class="list">`;
     if (!cs.length) html += `<div class="empty">Nenhuma compra. Toque em ＋ para registrar por foto da nota ou manualmente.</div>`;
     cs.forEach(c => html += `<div class="it" data-act="cVer" data-id="${c.id}"><div class="e">🧾</div><div class="grow"><div class="t">${esc(c.mercado || 'Mercado ?')}</div><div class="m">${fmtData(c.data)} · ${(c.itens || []).length} itens${c.notaId ? ' · 📷 nota' : ''}</div></div><b>${brl(c.total)}</b></div>`);
     html += `</div><button class="fab" data-act="cNova">＋</button>`;
   } else {
     const ps = Object.values(H).filter(x => !b || norm(x.nome).includes(b)).sort((a, c) => a.nome.localeCompare(c.nome));
     if (!ps.length) html += `<div class="empty">Sem histórico ainda.</div>`;
-    else html += `<table class="t"><tr><th>Produto</th><th class="n">Último</th><th class="n">Média</th><th class="n">Mín–Máx</th></tr>${ps.map(x => `<tr data-act="pVer" data-k="${esc(norm(x.nome))}"><td>${esc(x.nome)}<div class="small mute">${x.pts.length}× · ${esc(x.ult.mercado || '')}</div></td><td class="n">${brl(x.ult.pu)}<br><span class="ref small">${refKg(x.nome, x.ult.pu, x.un)}</span><br>${selo(x.ult.pu, x, x.ult.compraId)}</td><td class="n">${brl(x.media)}</td><td class="n small">${brl(x.min)}<br>${brl(x.max)}</td></tr>`).join('')}</table>
-      <p class="small mute">Preço unitário já com desconto do item. Toque para ver o histórico.</p>`;
+    else html += `<table class="t"><tr><th>Produto</th><th class="n">Último</th><th class="n">Média</th><th class="n">Mín–Máx</th></tr>${ps.map(x => `<tr data-act="pVer" data-k="${esc(norm(x.nome))}"><td>${esc(x.nome)}<div class="small mute">${x.pts.length}× · ${esc(x.ult.mercado || '')}</div></td><td class="n">${x.ult.anotado ? '🏷️ ' : ''}${brl(x.ult.pu)}<br><span class="ref small">${refKg(x.nome, x.ult.pu, x.un)}</span><br>${selo(x.ult.pu, x, x.ult.compraId)}</td><td class="n">${brl(x.media)}</td><td class="n small">${brl(x.min)}<br>${brl(x.max)}</td></tr>`).join('')}</table>
+      <p class="small mute">Preço unitário já com desconto do item. 🏷️ = preço anotado sem compra. Toque para ver o histórico.</p>`;
   }
   return html;
 }
 function verPreco(k) {
   const x = historicoPrecos()[k]; if (!x) return;
   sheet(esc(x.nome), `<div class="card"><div class="three small"><div>Média<br><b>${brl(x.media)}</b></div><div>Menor<br><b>${brl(x.min)}</b></div><div>Maior<br><b>${brl(x.max)}</b></div></div></div>
-   <table class="t"><tr><th>Data</th><th>Mercado</th><th class="n">Preço un.</th></tr>${[...x.pts].reverse().map(p => `<tr><td>${fmtData(p.data)}</td><td>${esc(p.mercado || '')}</td><td class="n">${brl(p.pu)}</td></tr>`).join('')}</table>`);
+   <table class="t"><tr><th>Data</th><th>Mercado</th><th class="n">Preço un.</th><th></th></tr>${[...x.pts].reverse().map(p => `<tr><td>${fmtData(p.data)}</td><td>${esc(p.mercado || '')}${p.anotado ? '<div class="small mute">🏷️ anotado, sem compra</div>' : ''}</td><td class="n">${brl(p.pu)}</td><td class="n">${p.anotado ? `<button class="btn sm red" data-apaga="${p.compraId}">✕</button>` : ''}</td></tr>`).join('')}</table>`, (b, close) => {
+    b.onclick = e => { const x = e.target.closest('[data-apaga]'); if (x) duploToque(x, async () => { await DB.del('compras', x.dataset.apaga); close(); toast('Anotação apagada'); }); };
+  });
 }
 function verCompra(id) {
   const c = S.data.compras.find(x => x.id === id); if (!c) return;
@@ -459,7 +553,7 @@ function verCompra(id) {
     <div class="row wrap" style="margin-top:10px">${c.notaId ? `<button class="btn sec" id="nota">📷 Ver nota</button>` : ''}<button class="btn sec" id="desp">🥫 Levar itens p/ despensa</button><button class="btn ghost" id="ed">Editar</button><button class="btn red" id="del">Apagar</button></div>`, (b, close) => {
     $('#nota', b) && ($('#nota', b).onclick = () => verNota(c.notaId));
     $('#ed', b).onclick = () => { close(); formCompra(c); };
-    $('#del', b).onclick = e => duploToque(e.target, async () => { await DB.del('compras', c.id); if (c.notaId) await DB.del('notas', c.notaId); close(); });
+    $('#del', b).onclick = e => duploToque(e.target, async () => { await DB.del('compras', c.id); if (c.notaId) await apagarNota(c.notaId); close(); });
     $('#desp', b).onclick = () => { close(); levarParaDespensa(c); };
   });
 }
@@ -474,52 +568,113 @@ function levarParaDespensa(c) {
     };
   });
 }
+const imgNota = u => /^data:application\/pdf/.test(u || '') ? `<a class="btn sec" style="display:block;text-align:center" href="${u}" download="nota.pdf">📄 Abrir PDF da nota</a>` : `<img src="${u}" style="width:100%;display:block">`;
 async function verNota(id) {
   const n = await DB.get('notas', id); if (!n) { toast('Nota não encontrada'); return; }
-  sheet('Nota fiscal', `<img src="${n.img}" style="width:100%;border-radius:10px"><p class="small mute">${esc(n.mercado || '')} · ${fmtData(n.data)}</p>`);
+  const partes = (await Promise.all((n.partes || []).map(p => DB.get('notas', p)))).filter(Boolean).sort((a, b) => a.ordem - b.ordem);
+  sheet('Nota fiscal', `<div style="border-radius:10px;overflow:hidden">${[n, ...partes].map(x => imgNota(x.img)).join('')}</div><p class="small mute">${esc(n.mercado || '')} · ${fmtData(n.data)}</p>`);
+}
+async function apagarNota(id) { const n = await DB.get('notas', id); await Promise.all([...(n?.partes || []), id].map(x => DB.del('notas', x))); }
+// Linha de item: nome; [− qtd +] un; preço unitário → total = preço × qtd
+const r2 = v => Math.round(v * 100) / 100;
+const fmtQ = v => v == null ? '' : String(+Number(v).toFixed(3));
+function passoQtd(un) { return un === 'kg' ? 0.1 : 1; }
+function stepper(qtd, attrs = '') { return `<div class="step"><button type="button" data-dq="-1" ${attrs}>−</button><input data-k="qtd" inputmode="decimal" value="${esc(fmtQ(qtd))}" ${attrs}><button type="button" data-dq="1" ${attrs}>+</button></div>`; }
+function linhaItem(i, n) {
+  return `<div class="card item" data-n="${n}"><div class="row"><input class="inp grow" data-k="produto" value="${esc(i.produto || i.nomeNota || '')}" placeholder="Produto"><button class="x" data-rm="${n}">✕</button></div>
+    ${i.produto && i.nomeNota && i.nomeNota !== i.produto ? `<div class="small mute" style="margin:2px 2px 0">${esc(i.nomeNota)}</div>` : ''}
+    <div class="linha-qp">${stepper(i.qtd ?? 1)}<select class="inp un" data-k="un">${['un', 'kg'].map(u => `<option ${u === (i.un === 'kg' ? 'kg' : 'un') ? 'selected' : ''}>${u}</option>`).join('')}</select>
+      <label class="pfx"><span>R$</span><input data-k="precoUnit" inputmode="decimal" placeholder="preço un." value="${esc(i.precoUnit ?? '')}"></label></div>
+    <div class="row small" style="margin-top:5px"><span class="grow" data-tot></span><label class="mute row" style="gap:4px">desc. R$<input class="inp" data-k="desconto" inputmode="decimal" style="width:68px;padding:5px 7px" value="${esc(i.desconto || '')}"></label></div></div>`;
+}
+// Ajusta preço un./total de itens vindos da nota (um deles pode faltar)
+function normalizarItem(i) {
+  const o = { ...i, qtd: num(i.qtd) ?? 1, precoUnit: num(i.precoUnit), total: num(i.total), desconto: num(i.desconto) || 0, un: /kg/i.test(i.un || '') ? 'kg' : 'un' };
+  if (o.precoUnit == null && o.total != null && o.qtd) o.precoUnit = r2(o.total / o.qtd);
+  if (o.total == null && o.precoUnit != null) o.total = r2(o.precoUnit * o.qtd);
+  return o;
 }
 function formCompra(c = null) {
   const ed = !!c; c = c ? structuredClone(c) : { data: iso(new Date()), mercado: '', total: null, desconto: 0, itens: [] };
-  let notaImg = null;
-  const linha = (i, n) => `<div class="card" style="padding:8px" data-n="${n}"><div class="row"><input class="grow" data-k="produto" value="${esc(i.produto || i.nomeNota || '')}" placeholder="Produto" style="border:1px solid var(--line);border-radius:8px;padding:6px"><button class="x" data-rm="${n}">✕</button></div>
-    <div class="three" style="margin-top:5px"><input data-k="qtd" inputmode="decimal" value="${esc(i.qtd ?? '')}" placeholder="Qtd" style="border:1px solid var(--line);border-radius:8px;padding:6px"><input data-k="total" inputmode="decimal" value="${esc(i.total ?? '')}" placeholder="Total R$" style="border:1px solid var(--line);border-radius:8px;padding:6px"><input data-k="desconto" inputmode="decimal" value="${esc(i.desconto || '')}" placeholder="Desc. R$" style="border:1px solid var(--line);border-radius:8px;padding:6px"></div></div>`;
+  c.itens = (c.itens || []).map(normalizarItem);
+  let notaArqs = [];
   sheet(ed ? 'Editar compra' : 'Registrar compra', `
     ${ed ? '' : `<button class="btn sec" style="width:100%;margin-bottom:10px" id="foto">📷 Ler foto/print da nota</button>`}
     <div id="lendo" class="small mute hide"></div>
     <div class="two"><label class="f"><span>Mercado</span><input id="mercado" value="${esc(c.mercado)}" list="mercados"></label><label class="f"><span>Data</span><input id="data" type="date" value="${esc(c.data)}"></label></div>
-    <datalist id="mercados">${[...new Set(S.data.compras.map(x => x.mercado).filter(Boolean))].map(m => `<option value="${esc(m)}">`).join('')}</datalist>
+    <datalist id="mercados">${mercadosConhecidos().map(m => `<option value="${esc(m)}">`).join('')}</datalist>
     <div class="two"><label class="f"><span>Total pago (R$)</span><input id="total" inputmode="decimal" value="${esc(c.total ?? '')}"></label><label class="f"><span>Desconto total (R$)</span><input id="desconto" inputmode="decimal" value="${esc(c.desconto || '')}"></label></div>
-    <h2>Itens</h2><div id="itens">${c.itens.map(linha).join('')}</div>
-    <button class="btn ghost sm" id="add">＋ Item</button> <span class="small mute" id="soma"></span>
+    <h2>Itens</h2><div id="itens">${c.itens.map(linhaItem).join('')}</div>
+    <button class="btn ghost" style="width:100%" id="add">＋ Item</button>
+    <div class="small" id="soma" style="margin-top:6px"></div>
     <label class="f" style="margin-top:8px"><span>Observações</span><input id="obs" value="${esc(c.obs || '')}"></label>
     <button class="btn" style="width:100%" id="salvar">Salvar compra</button>`, (b, close) => {
-    const ler = () => { b.querySelectorAll('#itens [data-n]').forEach(el => { const i = c.itens[+el.dataset.n]; el.querySelectorAll('[data-k]').forEach(x => { const k = x.dataset.k; i[k] = k === 'produto' ? x.value.trim() : num(x.value); }); }); };
-    const redesenha = () => { $('#itens', b).innerHTML = c.itens.map(linha).join(''); soma(); };
-    const soma = () => { ler(); const s = c.itens.reduce((a, i) => a + (i.total || 0) - (i.desconto || 0), 0); $('#soma', b).textContent = `Soma dos itens: ${brl(s)}`; };
-    $('#itens', b).addEventListener('input', soma);
-    $('#itens', b).addEventListener('click', e => { const r = e.target.closest('[data-rm]'); if (r) { ler(); c.itens.splice(+r.dataset.rm, 1); redesenha(); } });
-    $('#add', b).onclick = () => { ler(); c.itens.push({ produto: '', qtd: 1, un: 'un', total: null, desconto: 0 }); redesenha(); };
+    const lerLinha = el => { const i = c.itens[+el.dataset.n]; el.querySelectorAll('[data-k]').forEach(x => { const k = x.dataset.k; i[k] = k === 'produto' || k === 'un' ? x.value.trim() : num(x.value); }); return i; };
+    const ler = () => b.querySelectorAll('#itens [data-n]').forEach(lerLinha);
+    const totLinha = (el, i) => { const t = el.querySelector('[data-tot]'); t.innerHTML = i.total != null ? `${fmtQ(i.qtd)} ${esc(i.un)} × ${brl(i.precoUnit)} = <b>${brl(i.total)}</b>${i.desconto ? ` <span style="color:var(--pri)">− ${brl(i.desconto)}</span>` : ''}` : '<span class="mute">informe o preço</span>'; };
+    const soma = () => {
+      ler(); b.querySelectorAll('#itens [data-n]').forEach(el => totLinha(el, c.itens[+el.dataset.n]));
+      const s = r2(c.itens.reduce((a, i) => a + (i.total || 0) - (i.desconto || 0), 0)); const tp = num($('#total', b).value);
+      const dif = tp != null && c.itens.length ? r2(tp - s) : null;
+      $('#soma', b).innerHTML = `Soma dos itens: <b>${brl(s)}</b>${dif ? ` · <span style="color:var(--amb)">difere do total pago em ${brl(dif)}</span>` : dif === 0 ? ' · <span style="color:var(--pri)">confere com o total ✓</span>' : ''}`;
+    };
+    const redesenha = () => { $('#itens', b).innerHTML = c.itens.map(linhaItem).join(''); soma(); };
+    $('#itens', b).addEventListener('input', e => {
+      const el = e.target.closest('[data-n]'); if (!el) return; const i = lerLinha(el);
+      if (['qtd', 'precoUnit'].includes(e.target.dataset.k)) i.total = i.precoUnit != null ? r2(i.precoUnit * (i.qtd ?? 1)) : i.total;
+      soma();
+    });
+    $('#itens', b).addEventListener('change', e => { if (e.target.dataset.k === 'un') { const el = e.target.closest('[data-n]'); lerLinha(el); } });
+    $('#total', b).oninput = soma;
+    $('#itens', b).addEventListener('click', e => {
+      const r = e.target.closest('[data-rm]'), dq = e.target.closest('[data-dq]');
+      if (r) { ler(); c.itens.splice(+r.dataset.rm, 1); redesenha(); }
+      if (dq) {
+        const el = dq.closest('[data-n]'); const i = lerLinha(el); const p = passoQtd(i.un);
+        i.qtd = +Math.max(p, (i.qtd ?? 1) + (+dq.dataset.dq) * p).toFixed(3);
+        el.querySelector('[data-k="qtd"]').value = fmtQ(i.qtd);
+        if (i.precoUnit != null) i.total = r2(i.precoUnit * i.qtd);
+        soma();
+      }
+    });
+    $('#add', b).onclick = () => { ler(); c.itens.push({ produto: '', qtd: 1, un: 'un', precoUnit: null, total: null, desconto: 0 }); redesenha(); const ult = b.querySelector('#itens [data-n]:last-child [data-k="produto"]'); ult?.focus(); };
     soma();
     $('#foto', b) && ($('#foto', b).onclick = async () => {
-      const fs = await escolherFoto(true); if (!fs.length) return;
-      const L = $('#lendo', b); L.classList.remove('hide'); L.innerHTML = '<span class="spin"></span> Lendo a nota…';
+      const fs = await obterFotos({ titulo: 'Foto da nota', max: 6, pdf: true, dica: 'Nota comprida: tire em partes, de cima para baixo (“Mais uma foto”), ou envie o print inteiro. Também aceita o PDF da NFC-e.', botao: 'Ler nota' }); if (!fs.length) return;
+      const L = $('#lendo', b); L.classList.remove('hide'); L.innerHTML = '<span class="spin"></span> Lendo a nota… (notas grandes podem levar até 1 minuto)';
+      $('#foto', b).disabled = true;
       try {
-        const urls = await Promise.all(fs.slice(0, 4).map(f => comprimir(f, 1800, 0.8)));
-        notaImg = await comprimir(fs[0], 1400, 0.7);
+        const urls = await Promise.all(fs.map(notaParaIA));
         const r = await gemini(P_NOTA, urls);
-        $('#mercado', b).value = r.mercado || ''; if (r.data) $('#data', b).value = r.data;
+        if (r.erro) throw new Error('A IA não reconheceu uma nota fiscal na imagem (' + r.erro + ').');
+        if (!(r.itens || []).length) throw new Error('A IA não encontrou itens. Confira se a foto está nítida e inteira.');
+        notaArqs = fs;
+        $('#mercado', b).value = r.mercado || ''; if (/^\d{4}-\d{2}-\d{2}$/.test(r.data || '')) $('#data', b).value = r.data;
         $('#total', b).value = r.total ?? ''; $('#desconto', b).value = r.desconto || '';
-        c.itens = (r.itens || []).map(i => ({ ...i, precoUnit: i.precoUnit })); redesenha();
-        L.innerHTML = '✅ Nota lida. Confira itens e valores antes de salvar.';
-      } catch (e) { L.innerHTML = '⚠️ ' + esc(e.message); notaImg = notaImg || null; }
+        c.itens = r.itens.map(normalizarItem); redesenha();
+        L.innerHTML = `✅ Nota lida: ${c.itens.length} itens. Confira itens e valores antes de salvar.`;
+      } catch (e) { L.innerHTML = `⚠️ ${esc(e.message)} <button class="btn sm sec" id="tentar">Tentar de novo</button>`; $('#tentar', b).onclick = () => $('#foto', b).click(); }
+      finally { $('#foto', b).disabled = false; }
     });
-    $('#salvar', b).onclick = async () => {
+    $('#salvar', b).onclick = async e => {
       ler(); const v = id => $('#' + id, b).value.trim();
-      const dados = { mercado: v('mercado'), data: v('data'), total: num(v('total')), desconto: num(v('desconto')) || 0, obs: v('obs'), itens: c.itens.filter(i => i.produto).map(i => ({ ...i, nomeNota: i.nomeNota || i.produto, un: i.un || 'un' })) };
-      if (dados.total == null) dados.total = +dados.itens.reduce((a, i) => a + (i.total || 0) - (i.desconto || 0), 0).toFixed(2);
-      if (notaImg) { const nid = await DB.add('notas', { img: notaImg, data: dados.data, mercado: dados.mercado }); dados.notaId = nid; }
-      if (ed) await DB.set('compras', c.id, dados); else await DB.add('compras', dados);
-      close(); toast('Compra salva');
+      const dados = { mercado: v('mercado'), data: v('data'), total: num(v('total')), desconto: num(v('desconto')) || 0, obs: v('obs'),
+        itens: c.itens.filter(i => i.produto).map(i => { const o = { ...i, nomeNota: i.nomeNota || i.produto, un: i.un || 'un' }; if (o.total == null && o.precoUnit != null) o.total = r2(o.precoUnit * (o.qtd ?? 1)); return o; }) };
+      if (dados.total == null) dados.total = r2(dados.itens.reduce((a, i) => a + (i.total || 0) - (i.desconto || 0), 0));
+      const bt = e.target; bt.disabled = true; bt.innerHTML = '<span class="spin"></span> Salvando…';
+      try {
+        if (notaArqs.length) {
+          const pedacos = (await Promise.all(notaArqs.map(notaParaGuardar))).flat();
+          if (pedacos.length) {
+            const nid = uid(), extras = [];
+            for (let k = 1; k < pedacos.length; k++) { const pid = `${nid}_p${k}`; await DB.set('notas', pid, { img: pedacos[k], parteDe: nid, ordem: k }); extras.push(pid); }
+            await DB.set('notas', nid, { img: pedacos[0], partes: extras, data: dados.data, mercado: dados.mercado });
+            dados.notaId = nid;
+          }
+        }
+        if (ed) await DB.set('compras', c.id, dados); else await DB.add('compras', dados);
+        close(); toast('Compra salva');
+      } catch (er) { bt.disabled = false; bt.textContent = 'Salvar compra'; toast('Não salvou: ' + (er.code || er.message), 5000); console.error(er); }
     };
   });
 }
@@ -591,9 +746,9 @@ async function importar(j) {
 }
 async function galeria() {
   const close = sheet('Notas fotografadas', '<div class="empty"><span class="spin"></span></div>');
-  const ns = (await DB.all('notas')).sort((a, b) => (b.data || '').localeCompare(a.data || ''));
+  const ns = (await DB.all('notas')).filter(n => !n.parteDe).sort((a, b) => (b.data || '').localeCompare(a.data || ''));
   close();
-  sheet('Notas fotografadas', ns.length ? `<div class="gal">${ns.map(n => `<figure data-id="${n.id}"><img src="${n.img}" loading="lazy"><figcaption>${fmtData(n.data)}<br>${esc(n.mercado || '')}</figcaption></figure>`).join('')}</div>` : '<div class="empty">Nenhuma nota guardada ainda.</div>', b => {
+  sheet('Notas fotografadas', ns.length ? `<div class="gal">${ns.map(n => `<figure data-id="${n.id}">${/^data:application\/pdf/.test(n.img || '') ? '<div style="height:130px;display:flex;align-items:center;justify-content:center;font-size:44px">📄</div>' : `<img src="${n.img}" loading="lazy">`}<figcaption>${fmtData(n.data)}<br>${esc(n.mercado || '')}</figcaption></figure>`).join('')}</div>` : '<div class="empty">Nenhuma nota guardada ainda.</div>', b => {
     b.onclick = e => { const f = e.target.closest('figure'); if (f) verNota(f.dataset.id); };
   });
 }
@@ -678,6 +833,7 @@ function ligarEventos() {
     else if (a === 'galeria') galeria();
     else if (a === 'perfilEdit') editarPerfil(id);
     else if (a === 'mercado') modoMercado();
+    else if (a === 'anotar') anotarPreco();
   });
 }
 
@@ -963,21 +1119,67 @@ function painelHistorico(nome, preco) {
   }).join('');
 }
 const sessao = () => S.data.mercado.find(d => d.id === 'sessao') || null;
+const comprasReais = () => S.data.compras.filter(c => c.tipo !== 'consulta');
+function mercadosConhecidos() { const n = {}; S.data.compras.forEach(c => { if (c.mercado) n[c.mercado] = (n[c.mercado] || 0) + 1; }); return Object.keys(n).sort((a, b) => n[b] - n[a]); }
+// Preço visto na gôndola, sem compra: vira um registro "consulta" (entra no histórico de preços, não no gasto)
+async function salvarAnotacao({ mercado, produto, un, preco, secao, obs }) {
+  await DB.add('compras', { tipo: 'consulta', mercado: mercado || 'Mercado', data: iso(new Date()), total: null, desconto: 0, obs: obs || 'Preço anotado sem compra.',
+    itens: [{ produto, nomeNota: produto, qtd: 1, un: un || 'un', precoUnit: preco, total: preco, desconto: 0, secao: secao || 'outros' }] });
+}
+async function lerEtiqueta(b, ids) {
+  const fs = await obterFotos({ titulo: 'Foto do produto / etiqueta', max: 2, dica: 'Enquadre a etiqueta de preço da gôndola (e a embalagem, se quiser).', botao: 'Ler foto' }); if (!fs.length) return null;
+  const L = $(ids.lendo, b); L.classList.remove('hide'); L.innerHTML = '<span class="spin"></span> Lendo foto…';
+  try {
+    const urls = await Promise.all(fs.map(f => comprimir(f, 1600, 0.8)));
+    const r = await gemini(P_GONDOLA, urls);
+    if (r.produto) $(ids.prod, b).value = r.produto;
+    const p = r.precoPromo ?? r.preco; if (p != null) $(ids.preco, b).value = p;
+    if (r.un === 'kg') $(ids.un, b).value = 'kg';
+    L.innerHTML = `✅ Confira os campos.${r.precoPromo != null && r.preco != null ? ` Preço normal ${brl(r.preco)}, promoção ${brl(r.precoPromo)}.` : ''}${r.precoKg ? ` Etiqueta: ${brl(r.precoKg)}/kg.` : ''}`;
+    return r;
+  } catch (er) { L.innerHTML = '⚠️ ' + esc(er.message); return null; }
+}
+function anotarPreco() {
+  const ult = S.data.compras.filter(c => c.tipo === 'consulta').sort((a, b) => (b._em || 0) - (a._em || 0));
+  sheet('🏷️ Anotar preço', `<p class="small mute" style="margin-top:0">Para consultar depois: entra no histórico de preços, mas não conta como gasto.</p>
+    <label class="f"><span>Mercado</span><input id="apMerc" list="apMercs" value="${esc(sessao()?.mercado || ult[0]?.mercado || '')}" autocomplete="off"></label>
+    <datalist id="apMercs">${mercadosConhecidos().map(m => `<option value="${esc(m)}">`).join('')}</datalist>
+    <div class="row"><input id="apProd" class="search grow" placeholder="Produto (ex.: Azeite Gallo 500 ml)" autocomplete="off"><button class="btn sec" id="apFoto" title="Ler etiqueta">📷</button></div>
+    <div class="row" style="margin-top:6px"><select id="apUn" class="inp un"><option>un</option><option>kg</option></select><label class="pfx grow"><span>R$</span><input id="apPreco" inputmode="decimal" placeholder="preço"></label></div>
+    <div id="apLendo" class="small mute hide"></div><div id="apHist" style="margin-top:8px"></div>
+    <button class="btn" style="width:100%;margin-top:6px" id="apOk">Salvar e anotar outro</button>
+    <h2>Anotados hoje</h2><div id="apHoje"></div>`, b => {
+    let secao = 'outros';
+    const hoje_ = () => { const h = S.data.compras.filter(c => c.tipo === 'consulta' && c.data === iso(new Date())).sort((a, c) => (c._em || 0) - (a._em || 0)); $('#apHoje', b).innerHTML = h.length ? h.map(c => `<div class="small" style="padding:4px 2px;border-bottom:1px solid var(--line)">${esc(c.itens?.[0]?.produto)} — <b>${brl(c.itens?.[0]?.precoUnit)}</b>${c.itens?.[0]?.un === 'kg' ? '/kg' : ''} <span class="mute">· ${esc(c.mercado)}</span></div>`).join('') : '<div class="small mute">Nenhum ainda.</div>'; };
+    hoje_();
+    const hist = () => { $('#apHist', b).innerHTML = painelHistorico($('#apProd', b).value.trim(), num($('#apPreco', b).value)); };
+    let tmo; $('#apProd', b).oninput = () => { clearTimeout(tmo); tmo = setTimeout(hist, 250); }; $('#apPreco', b).oninput = hist;
+    $('#apFoto', b).onclick = async () => { const r = await lerEtiqueta(b, { lendo: '#apLendo', prod: '#apProd', preco: '#apPreco', un: '#apUn' }); if (r?.secao) secao = r.secao; hist(); };
+    $('#apOk', b).onclick = async () => {
+      const produto = $('#apProd', b).value.trim(), preco = num($('#apPreco', b).value);
+      if (!produto) return toast('Informe o produto'); if (preco == null) return toast('Informe o preço');
+      await salvarAnotacao({ mercado: $('#apMerc', b).value.trim(), produto, un: $('#apUn', b).value, preco, secao });
+      toast('Preço anotado'); $('#apProd', b).value = ''; $('#apPreco', b).value = ''; $('#apUn', b).value = 'un'; $('#apHist', b).innerHTML = ''; $('#apLendo', b).classList.add('hide'); secao = 'outros';
+      setTimeout(hoje_, 300); $('#apProd', b).focus();
+    };
+  });
+}
 async function salvarSessao(dados) { await DB.set('mercado', 'sessao', dados); }
 
 function modoMercado() {
   const ses = sessao() || { mercado: '', inicio: iso(new Date()), itens: [] };
   if (!sessao()) salvarSessao(ses);
-  const mercados = [...new Set(S.data.compras.map(c => c.mercado).filter(Boolean))];
+  const mercados = mercadosConhecidos();
   const close = sheet('🛒 Modo mercado', `
     <label class="f"><span>Mercado</span><input id="mmMerc" list="mmMercs" value="${esc(ses.mercado)}" placeholder="ex.: Max Atacadista" autocomplete="off"></label>
     <datalist id="mmMercs">${mercados.map(m => `<option value="${esc(m)}">`).join('')}</datalist>
     <div class="card" style="padding:10px">
       <div class="row"><input id="mmProd" class="search grow" placeholder="Produto (ex.: patinho, Camil 1 kg)…" autocomplete="off" autocorrect="off"><button class="btn sec" id="mmFoto" title="Ler foto do produto ou da etiqueta">📷</button></div>
-      <div class="three" style="margin-top:6px"><input id="mmQtd" class="search" inputmode="decimal" placeholder="Qtd" value="1"><select id="mmUn" class="search"><option>un</option><option>kg</option></select><input id="mmPreco" class="search" inputmode="decimal" placeholder="Preço un. R$"></div>
+      <div class="linha-qp" id="mmQP" style="margin-top:6px">${stepper(1)}<select id="mmUn" class="inp un"><option>un</option><option>kg</option></select><label class="pfx"><span>R$</span><input id="mmPreco" inputmode="decimal" placeholder="preço un."></label></div>
+      <div class="small" id="mmTot" style="margin-top:4px"></div>
       <div id="mmLendo" class="small mute hide"></div>
       <div id="mmHist" style="margin-top:8px"></div>
-      <button class="btn" style="width:100%;margin-top:6px" id="mmAdd">＋ Pôr no carrinho</button>
+      <div class="row" style="margin-top:6px"><button class="btn grow" id="mmAdd">＋ Pôr no carrinho</button><button class="btn sec" id="mmAnota" title="Guardar só o preço, sem comprar">🏷️ Só anotar</button></div>
     </div>
     <div id="mmCorpo"></div>
     <div class="row" style="margin-top:10px"><button class="btn grow" id="mmFim">✅ Finalizar compra</button><button class="btn red" id="mmCanc">Descartar</button></div>
@@ -991,40 +1193,41 @@ function modoMercado() {
         ${naLista.length ? `<h2>Da lista (${naLista.length})</h2><div class="chips" style="flex-wrap:wrap">${naLista.map(l => `<button class="chip" data-mml="${esc(l.id)}">${l.icone} ${esc(l.nome)}${l.spec ? ' · ' + esc(l.spec) : ''}</button>`).join('')}</div>` : ''}
         <h2 class="row"><span class="grow">Carrinho (${itens.length})</span><b style="font-size:17px;color:var(--ink)">${brl(tot)}</b></h2>
         ${itens.length ? itens.map((i, n) => { const h = buscarHistorico(i.produto)[0]; const d = h && i.preco ? i.preco - h.media : null;
-          return `<div class="it" style="display:flex;gap:8px;align-items:center;background:#fff;border-radius:12px;padding:8px;margin-bottom:6px"><div class="grow"><b>${esc(i.produto)}</b><div class="small mute">${esc(i.qtd)} ${esc(i.un)} × ${brl(i.preco)} = <b>${brl((i.preco || 0) * (i.qtd || 1))}</b> <span class="ref">${refKg(i.produto, i.preco, i.un)}</span></div>
-          ${d == null ? '' : Math.abs(d) / h.media <= 0.05 ? '<span class="badge b-gry">na média</span>' : d < 0 ? `<span class="badge b-grn">${brl(-d)} abaixo da média</span>` : `<span class="badge b-red">${brl(d)} acima da média</span>`}</div><button class="x" data-mmrm="${n}">✕</button></div>`; }).join('') : '<div class="empty">Carrinho vazio.</div>'}`;
+          return `<div class="it" style="display:flex;gap:8px;align-items:center;background:#fff;border-radius:12px;padding:8px;margin-bottom:6px"><div class="grow"><b>${esc(i.produto)}</b><div class="small mute">${fmtQ(i.qtd)} ${esc(i.un)} × ${brl(i.preco)} = <b>${brl((i.preco || 0) * (i.qtd || 1))}</b> <span class="ref">${refKg(i.produto, i.preco, i.un)}</span></div>
+          ${d == null ? '' : Math.abs(d) / h.media <= 0.05 ? '<span class="badge b-gry">na média</span>' : d < 0 ? `<span class="badge b-grn">${brl(-d)} abaixo da média</span>` : `<span class="badge b-red">${brl(d)} acima da média</span>`}</div><div class="step sm"><button data-mmq="${n}" data-d="-1">−</button><button data-mmq="${n}" data-d="1">+</button></div><button class="x" data-mmrm="${n}">✕</button></div>`; }).join('') : '<div class="empty">Carrinho vazio.</div>'}`;
     };
     S.mercadoHook = () => { if (b.isConnected) corpo(); else S.mercadoHook = null; };
     corpo();
     const hist = () => { $('#mmHist', b).innerHTML = painelHistorico($('#mmProd', b).value.trim(), num($('#mmPreco', b).value)); };
     let tmo; $('#mmProd', b).oninput = () => { const el = $('#mmProd', b), lid = el.dataset.lista; if (lid) { const it = S.data.lista.find(x => x.id === lid); if (!it || !norm(el.value).startsWith(norm(it.nome).slice(0, 4))) delete el.dataset.lista; } clearTimeout(tmo); tmo = setTimeout(hist, 250); };
-    $('#mmPreco', b).oninput = hist;
+    const qtdAtual = () => num($('#mmQP [data-k="qtd"]', b).value) || 1;
+    const totAtual = () => { const p = num($('#mmPreco', b).value), q = qtdAtual(); $('#mmTot', b).innerHTML = p != null ? `${fmtQ(q)} ${$('#mmUn', b).value} × ${brl(p)} = <b>${brl(r2(p * q))}</b>` : ''; };
+    $('#mmPreco', b).oninput = () => { hist(); totAtual(); };
+    $('#mmQP', b).addEventListener('input', totAtual);
+    $('#mmUn', b).onchange = totAtual;
+    $('#mmQP', b).addEventListener('click', e => { const d = e.target.closest('[data-dq]'); if (!d) return; const p = passoQtd($('#mmUn', b).value); $('#mmQP [data-k="qtd"]', b).value = fmtQ(+Math.max(p, qtdAtual() + (+d.dataset.dq) * p).toFixed(3)); totAtual(); });
     $('#mmMerc', b).onchange = () => salvarSessao({ ...(sessao() || ses), mercado: $('#mmMerc', b).value.trim() });
     b.addEventListener('click', async e => {
-      const l = e.target.closest('[data-mml]'), rm = e.target.closest('[data-mmrm]');
+      const l = e.target.closest('[data-mml]'), rm = e.target.closest('[data-mmrm]'), mq = e.target.closest('[data-mmq]');
+      if (mq) { const s = sessao() || ses; const itens = [...(s.itens || [])]; const it = { ...itens[+mq.dataset.mmq] }; const p = passoQtd(it.un); it.qtd = +Math.max(p, (it.qtd || 1) + (+mq.dataset.d) * p).toFixed(3); itens[+mq.dataset.mmq] = it; await salvarSessao({ ...s, itens }); }
       if (l) { const it = S.data.lista.find(x => x.id === l.dataset.mml); if (!it) return; $('#mmProd', b).value = it.nome + (it.spec ? ' ' + it.spec : ''); $('#mmProd', b).dataset.lista = it.id; secao = it.secao || secao; hist(); $('#mmPreco', b).focus(); }
       if (rm) { const s = sessao() || ses; const itens = [...(s.itens || [])]; itens.splice(+rm.dataset.mmrm, 1); await salvarSessao({ ...s, itens }); }
     });
     $('#mmAdd', b).onclick = async () => {
       const produto = $('#mmProd', b).value.trim(); if (!produto) return toast('Informe o produto');
       const s = sessao() || ses;
-      const item = { produto, qtd: num($('#mmQtd', b).value) || 1, un: $('#mmUn', b).value, preco: num($('#mmPreco', b).value), secao, listaId: $('#mmProd', b).dataset.lista || null };
+      const item = { produto, qtd: qtdAtual(), un: $('#mmUn', b).value, preco: num($('#mmPreco', b).value), secao, listaId: $('#mmProd', b).dataset.lista || null };
       await salvarSessao({ ...s, mercado: $('#mmMerc', b).value.trim(), itens: [...(s.itens || []), item] });
-      $('#mmProd', b).value = ''; delete $('#mmProd', b).dataset.lista; $('#mmPreco', b).value = ''; $('#mmQtd', b).value = 1; $('#mmUn', b).value = 'un'; $('#mmHist', b).innerHTML = ''; secao = 'mercearia';
+      $('#mmProd', b).value = ''; delete $('#mmProd', b).dataset.lista; $('#mmPreco', b).value = ''; $('#mmQP [data-k="qtd"]', b).value = 1; $('#mmUn', b).value = 'un'; $('#mmHist', b).innerHTML = ''; $('#mmTot', b).innerHTML = ''; secao = 'mercearia';
     };
-    $('#mmFoto', b).onclick = async () => {
-      const fs = await escolherFoto(true); if (!fs.length) return;
-      const L = $('#mmLendo', b); L.classList.remove('hide'); L.innerHTML = '<span class="spin"></span> Lendo foto…';
-      try {
-        const urls = await Promise.all(fs.slice(0, 2).map(f => comprimir(f, 1400, 0.75)));
-        const r = await gemini(P_GONDOLA, urls);
-        if (r.produto) $('#mmProd', b).value = r.produto;
-        const p = r.precoPromo ?? r.preco; if (p != null) $('#mmPreco', b).value = p;
-        if (r.un === 'kg') $('#mmUn', b).value = 'kg'; if (r.secao) secao = r.secao;
-        L.innerHTML = `✅ Confira os campos.${r.precoPromo != null && r.preco != null ? ` Preço normal ${brl(r.preco)}, promoção ${brl(r.precoPromo)}.` : ''}${r.precoKg ? ` Etiqueta: ${brl(r.precoKg)}/kg.` : ''}`;
-        hist();
-      } catch (er) { L.innerHTML = '⚠️ ' + esc(er.message); }
+    $('#mmAnota', b).onclick = async () => {
+      const produto = $('#mmProd', b).value.trim(), preco = num($('#mmPreco', b).value);
+      if (!produto) return toast('Informe o produto'); if (preco == null) return toast('Informe o preço');
+      await salvarAnotacao({ mercado: $('#mmMerc', b).value.trim() || (sessao() || ses).mercado, produto, un: $('#mmUn', b).value, preco, secao });
+      toast('🏷️ Preço anotado (não entrou no carrinho)');
+      $('#mmProd', b).value = ''; delete $('#mmProd', b).dataset.lista; $('#mmPreco', b).value = ''; $('#mmQP [data-k="qtd"]', b).value = 1; $('#mmUn', b).value = 'un'; $('#mmHist', b).innerHTML = ''; $('#mmTot', b).innerHTML = ''; secao = 'mercearia';
     };
+    $('#mmFoto', b).onclick = async () => { const r = await lerEtiqueta(b, { lendo: '#mmLendo', prod: '#mmProd', preco: '#mmPreco', un: '#mmUn' }); if (r?.secao) secao = r.secao; hist(); totAtual(); };
     $('#mmCanc', b).onclick = e => duploToque(e.target, async () => { await DB.del('mercado', 'sessao'); S.mercadoHook = null; closeSheet(); });
     $('#mmFim', b).onclick = async () => {
       const s = sessao() || ses; const itens = (s.itens || []);
