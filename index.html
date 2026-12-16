@@ -12,7 +12,7 @@
 <link rel="icon" href="./icon-192.png">
 <link rel="apple-touch-icon" href="./icon-180.png">
 <style>
-:root{--bg:#f6f4ef;--card:#fff;--ink:#1d2421;--mute:#6b736f;--line:#e4e1d8;--pri:#1f6f54;--pri2:#2f8f6d;--pril:#e3f1ea;--red:#d0453a;--redl:#fbe7e5;--amb:#c9820f;--ambl:#fdf1dc;--blu:#2d6cb5;--blul:#e5eef9;--r:14px;--sh:0 1px 3px rgba(0,0,0,.08)}
+:root{--bg:#f6f4ef;--card:#fff;--ink:#1d2421;--mute:#6b736f;--line:#e4e1d8;--pri:#1f6f54;--pri2:#2f8f6d;--pril:#e3f1ea;--red:#d0453a;--redl:#fbe7e5;--amb:#c9820f;--ambl:#fdf1dc;--blu:#2d6cb5;--blul:#e5eef9;--pur:#7c4dd6;--r:14px;--sh:0 1px 3px rgba(0,0,0,.08)}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 button,input,select,textarea{font:inherit;color:inherit}
@@ -114,6 +114,19 @@ label.chip{display:inline-flex;gap:5px;align-items:center}
 .pfx span{font-size:13px;color:var(--mute)}
 .pfx input{border:0;padding:9px 8px;width:100%;min-width:0;background:none}
 select.inp.un{padding:8px 4px}
+/* v1.4 — Comida e assistente */
+nav button{font-size:10.5px}
+.anel{position:relative;flex:none}.anel svg{display:block}.anel-c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;line-height:1.1}
+.macs{display:flex;justify-content:space-around;margin-top:10px}.mac{display:flex;flex-direction:column;align-items:center;gap:2px;text-align:center}
+.painel.fixo{position:sticky;top:calc(env(safe-area-inset-top) + 50px);z-index:5}
+.card.refc{padding:10px 12px}.ali{display:flex;gap:8px;align-items:center;padding:7px 0;border-top:1px solid var(--line);cursor:pointer}.ali .inp{padding:6px 7px}
+.addref{margin-top:6px;width:100%}
+.datanav{margin-bottom:8px;background:var(--card);border-radius:12px;padding:4px;box-shadow:var(--sh)}
+.md .mdp{margin:0 0 6px}.md .mdh{font-weight:700;margin:8px 0 4px}.md .mdq{border-left:3px solid var(--amb);background:var(--ambl);padding:6px 9px;border-radius:6px;margin:6px 0}
+.md .mdm{background:var(--pril);border-radius:8px;padding:7px 9px;margin:6px 0;font-weight:600;text-align:center}.md .mdl{margin:4px 0 6px;padding-left:20px}.md .mdhr{border:0;border-top:1px solid var(--line);margin:8px 0}
+.md .mdt{margin:6px 0}.md code{background:#f0eee7;border-radius:5px;padding:1px 4px;font-size:.92em}
+#composer{position:fixed;left:0;right:0;z-index:15;background:var(--bg);padding:8px 12px;border-top:1px solid var(--line);max-width:900px;margin:0 auto}
+
 </style>
 </head>
 <body>
@@ -131,6 +144,7 @@ select.inp.un{padding:8px 4px}
     <button data-tab="lista" class="on"><b>🛒</b>Lista</button>
     <button data-tab="despensa"><b>🥫</b>Despensa</button>
     <button data-tab="compras"><b>🧾</b>Compras</button>
+    <button data-tab="comida"><b>🍽️</b>Comida</button>
     <button data-tab="ia"><b>🤖</b>IA</button>
     <button data-tab="mais"><b>⚙️</b>Mais</button>
   </nav>

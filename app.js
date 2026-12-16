@@ -1,7 +1,7 @@
 import { SECOES, ICONES, LOCAIS, GRUPOS, UNIDADES } from './catalog.js';
 import { FIREBASE_CONFIG, CASA_ID } from './config.js';
 
-const VERSAO = '1.3.0';
+const VERSAO = '1.4.0';
 const FB = 'https://www.gstatic.com/firebasejs/13.4.0/';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -32,7 +32,9 @@ const diasAte = v => { const d = dataVal(v); return d ? Math.round((d - hoje()) 
 
 // ---------------- Camada de dados (Firebase ou modo local) ----------------
 const COLS = ['lista', 'catalogo', 'listas', 'despensa', 'compras', 'config', 'perfis', 'mercado'];
-const S = { user: null, tab: 'lista', online: true, data: Object.fromEntries(COLS.map(c => [c, []])), chat: JSON.parse(localStorage.getItem('chat') || '[]'), ui: { lista: 'principal', secao: 'todas', busca: '', dFiltro: 'todos', dLocal: 'todos', dBusca: '', cBusca: '', cModo: 'compras', agrupar: true } };
+// v1.4: alimentação. diario/cardapio só dos últimos 60 dias em tempo real (datas antigas são lidas sob demanda).
+const COLS_NOVAS = ['alimentos', 'pratos'], COLS_JANELA = ['diario', 'cardapio'];
+const S = { user: null, tab: 'lista', online: true, data: Object.fromEntries([...COLS, ...COLS_NOVAS, ...COLS_JANELA].map(c => [c, []])), chat: JSON.parse(localStorage.getItem('chat') || '[]'), ui: { lista: 'principal', secao: 'todas', busca: '', dFiltro: 'todos', dLocal: 'todos', dBusca: '', cBusca: '', cModo: 'compras', agrupar: true, fModo: 'diario', fData: null, fPessoa: null } };
 let DB = null;
 
 async function iniciarFirebase() {
@@ -55,6 +57,9 @@ async function iniciarFirebase() {
     logout: () => auth.signOut(a),
     onUser: cb => { auth.getRedirectResult(a).catch(() => { }); return auth.onAuthStateChanged(a, cb); },
     sub: (c, cb, onErr) => fs.onSnapshot(col(c), { includeMetadataChanges: true }, snap => {
+      cb(snap.docs.map(d => ({ id: d.id, ...d.data() })), snap.metadata);
+    }, onErr),
+    subDesde: (c, campo, valor, cb, onErr) => fs.onSnapshot(fs.query(col(c), fs.where(campo, '>=', valor)), { includeMetadataChanges: true }, snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })), snap.metadata);
     }, onErr),
     set: (c, id, data, merge = true) => fs.setDoc(ref(c, id), { ...data, _em: Date.now(), _por: S.user?.displayName?.split(' ')[0] || '' }, { merge }),
@@ -81,6 +86,7 @@ function iniciarLocal() {
     login: async () => { }, logout: async () => { },
     onUser: cb => { setTimeout(() => cb(user), 0); },
     sub: (c, cb) => { (subs[c] ||= []).push(cb); setTimeout(() => emit(c), 0); },
+    subDesde: (c, campo, valor, cb) => { const f = (docs, meta) => cb(docs.filter(d => (d[campo] || '') >= valor), meta); (subs[c] ||= []).push(f); setTimeout(() => emit(c), 0); },
     set: async (c, id, data, merge = true) => { const o = read(c); o[id] = merge ? { ...(o[id] || {}), ...data, _em: Date.now() } : { ...data, _em: Date.now() }; write(c, o); },
     add: async (c, data) => { const id = uid(); const o = read(c); o[id] = { ...data, _em: Date.now() }; write(c, o); return id; },
     del: async (c, id) => { const o = read(c); delete o[id]; write(c, o); },
@@ -189,7 +195,7 @@ function obterFotos({ titulo = 'Foto', max = 4, pdf = false, dica = '', botao = 
 }
 
 // ---------------- Leitura de fotos com Gemini ----------------
-let modeloCache = null;
+let modeloCache = null, modelosConta = [];
 async function modeloGemini(key) {
   const fixo = cfg().privado?.geminiModelo; if (fixo) return fixo;
   if (modeloCache) return modeloCache;
@@ -200,67 +206,142 @@ async function modeloGemini(key) {
       .map(m => m.name.replace('models/', ''))
       .filter(n => /^gemini-\d+(\.\d+)?-flash$/.test(n));
     ok.sort((a, b) => parseFloat(b.split('-')[1]) - parseFloat(a.split('-')[1]));
-    modeloCache = ok[0] || 'gemini-flash-latest';
+    modelosConta = ok; modeloCache = ok[0] || 'gemini-flash-latest';
   } catch { modeloCache = 'gemini-flash-latest'; }
   return modeloCache;
 }
 const espera = ms => new Promise(r => setTimeout(r, ms));
 function lerJSON(txt) {
-  const t = String(txt || '').replace(/```(?:json)?/g, '').trim();
+  let t = String(txt || '').replace(/```(?:json)?/gi, '').trim();
   try { return JSON.parse(t); } catch { }
   const i = t.indexOf('{'), j = t.lastIndexOf('}');
-  if (i >= 0 && j > i) return JSON.parse(t.slice(i, j + 1));
+  if (i >= 0 && j > i) { t = t.slice(i, j + 1); try { return JSON.parse(t); } catch { } return JSON.parse(t.replace(/,\s*([}\]])/g, '$1')); }
   throw new Error('sem JSON');
 }
+// Diagnóstico: últimas chamadas à IA (fica só neste aparelho) — Mais → Diagnóstico da IA
+function logIA(o) { try { const l = JSON.parse(localStorage.getItem('ia-log') || '[]'); l.unshift({ quando: new Date().toLocaleString('pt-BR'), ...o }); localStorage.setItem('ia-log', JSON.stringify(l.slice(0, 25))); } catch { } }
 function erroAmigavel(e, model) {
   const c = e.code, m = e.message || '';
   if (c === 429 || /quota|RESOURCE_EXHAUSTED/i.test(m)) return `Limite gratuito do Gemini atingido agora (${model}). Espere 1 minuto e tente de novo.`;
   if (c === 503 || c === 500 || /overloaded|UNAVAILABLE/i.test(m)) return 'O Gemini está sobrecarregado neste momento. Tente de novo em alguns segundos.';
   if (/API key not valid|API_KEY_INVALID/i.test(m)) return 'A chave do Gemini é inválida. Confira em Mais → Chave da IA.';
   if (e.parse) return 'A IA respondeu fora do formato esperado. Tente de novo; se repetir, tire a foto mais de perto e com boa luz.';
-  if (e.tokens) return 'A nota é longa demais para uma leitura só. Envie em 2 partes (duas fotos ou dois prints).';
+  if (e.tokens) return 'A resposta da IA foi cortada (muito longa). Envie em 2 partes (duas fotos ou dois prints).';
   if (/Failed to fetch|NetworkError|network/i.test(m)) return 'Sem internet para falar com o Gemini. Confira a conexão.';
   return `Gemini (${model}): ${m}`;
 }
+// Configuração de "raciocínio" por família de modelo: leitura de texto não precisa pensar muito,
+// e o raciocínio longo consome o limite de saída (resposta vazia/cortada).
+function pensamento(model) {
+  if (/2\.5-flash/.test(model)) return { thinkingBudget: 512 };
+  if (/gemini-[3-9]/.test(model)) return { thinkingLevel: 'low' };
+  return null;
+}
 // dataUrls podem ser imagens (JPEG) ou PDF. Tenta de novo quando o Gemini está ocupado e troca de modelo se preciso.
-async function gemini(prompt, dataUrls, { maxTokens = 16384 } = {}) {
+// json=false devolve texto (assistente). contents/system permitem conversa.
+async function gemini(prompt, dataUrls = [], { maxTokens = 16384, json = true, system = null, contents = null, temperature = 0.1, tarefa = 'ia' } = {}) {
   const key = cfg().privado?.geminiKey;
   if (!key) throw new Error('Configure a chave do Gemini em Mais → Chave da IA.');
   const principal = await modeloGemini(key);
-  const modelos = [...new Set([principal, 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-flash-lite-latest'])];
-  const parts = [{ text: prompt }, ...dataUrls.map(u => { const m = /^data:([^;]+);base64,/.exec(u); return { inline_data: { mime_type: m ? m[1] : 'image/jpeg', data: u.slice(u.indexOf(',') + 1) } }; })];
-  const body = JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.1, maxOutputTokens: maxTokens } });
+  const modelos = [...new Set([principal, ...modelosConta.slice(0, 2), 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-flash-lite-latest'])].slice(0, 4);
+  const parts = prompt != null ? [{ text: prompt }, ...dataUrls.map(u => { const m = /^data:([^;]+);base64,/.exec(u); return { inline_data: { mime_type: m ? m[1] : 'image/jpeg', data: u.slice(u.indexOf(',') + 1) } }; })] : null;
+  const kb = Math.round(dataUrls.reduce((a, u) => a + u.length, 0) * 0.75 / 1024);
   let ultimo = null, modeloErro = principal;
-  for (const model of modelos.slice(0, 3)) {
-    for (let t = 0; t < 2; t++) {
+  for (const model of modelos) {
+    let semThinking = false;
+    for (let t = 0; t < 3; t++) {
+      const t0 = Date.now();
+      const gc = { temperature, maxOutputTokens: maxTokens };
+      if (json) gc.responseMimeType = 'application/json';
+      const th = pensamento(model); if (th && !semThinking) gc.thinkingConfig = th;
+      const body = { contents: contents || [{ parts }], generationConfig: gc };
+      if (system) body.systemInstruction = { parts: [{ text: system }] };
       try {
-        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         const j = await r.json().catch(() => ({ error: { code: r.status, message: 'HTTP ' + r.status } }));
         if (j.error) { const e = new Error(j.error.message || 'erro'); e.code = j.error.code || r.status; throw e; }
         const cand = j.candidates?.[0];
         if (!cand) { const e = new Error(j.promptFeedback?.blockReason ? 'imagem recusada (' + j.promptFeedback.blockReason + ')' : 'resposta vazia'); e.code = 0; throw e; }
-        const txt = cand.content?.parts?.map(p => p.text || '').join('') || '';
-        try { return lerJSON(txt); }
-        catch { const e = new Error('formato'); if (cand.finishReason === 'MAX_TOKENS') e.tokens = true; else e.parse = true; throw e; }
+        const txt = (cand.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+        const okLog = () => logIA({ tarefa, modelo: model, ok: true, seg: (Date.now() - t0) / 1000, envioKB: kb, fim: cand.finishReason, uso: j.usageMetadata?.totalTokenCount, inicio: txt.slice(0, 160) });
+        if (!json) { if (!txt.trim()) { const e = new Error('resposta vazia (' + (cand.finishReason || '?') + ')'); e.code = 0; throw e; } okLog(); return txt; }
+        try { const o = lerJSON(txt); okLog(); return o; }
+        catch { const e = new Error('formato'); e.bruto = txt; if (cand.finishReason === 'MAX_TOKENS') e.tokens = true; else e.parse = true; throw e; }
       } catch (e) {
         ultimo = e; modeloErro = model; console.warn('Gemini', model, e);
-        if (e.tokens || /API key|API_KEY/i.test(e.message)) throw new Error(erroAmigavel(e, model));
-        const temporario = [429, 500, 503, 504].includes(e.code) || e.parse || /Failed to fetch/i.test(e.message);
-        if (temporario && t === 0) { await espera(e.code === 429 ? 4000 : 1800); continue; }
-        if (e.code === 400 && !/model/i.test(e.message)) throw new Error(erroAmigavel(e, model));
+        if (!e.bruto) logIA({ tarefa, modelo: model, ok: false, seg: (Date.now() - t0) / 1000, envioKB: kb, codigo: e.code, erro: String(e.message).slice(0, 300) });
+        else logIA({ tarefa, modelo: model, ok: false, envioKB: kb, erro: e.tokens ? 'cortada (MAX_TOKENS)' : 'JSON inválido', inicio: e.bruto.slice(0, 300) });
+        if (/API key|API_KEY/i.test(e.message)) throw Object.assign(new Error(erroAmigavel(e, model)), { bruto: e.bruto });
+        if (e.code === 400 && /thinking|budget|level/i.test(e.message) && !semThinking) { semThinking = true; continue; }
+        const temporario = [429, 500, 503, 504].includes(e.code) || e.parse || e.tokens || /Failed to fetch/i.test(e.message);
+        if (temporario && t === 0) { if (e.tokens) semThinking = true; await espera(e.code === 429 ? 4000 : 1800); continue; }
+        if (e.parse || e.tokens) throw Object.assign(new Error(erroAmigavel(e, model)), { bruto: e.bruto, tecnico: `${model} · ${e.tokens ? 'resposta cortada' : 'JSON inválido'}` }); // formato: outro modelo não resolve; quem chamou tenta o plano B
+        if (e.code === 400 && !/model|not found|not supported/i.test(e.message)) throw Object.assign(new Error(erroAmigavel(e, model)), { bruto: e.bruto, code: e.code });
         break; // tenta o próximo modelo
       }
     }
   }
-  throw new Error(erroAmigavel(ultimo || new Error('falha'), modeloErro));
+  throw Object.assign(new Error(erroAmigavel(ultimo || new Error('falha'), modeloErro)), { bruto: ultimo?.bruto, tecnico: `${modeloErro} · ${ultimo?.code ?? ''} ${String(ultimo?.message || '').slice(0, 200)}` });
 }
 const P_PRODUTO = `Você lê fotos de embalagens de produtos de mercado brasileiros (pode haver frente e verso). Responda SOMENTE JSON:
 {"produto": "nome genérico em português (ex.: Feijão carioca)", "marca": "", "categoria": "uma de: Despensa, Geladeira, Freezer, Hortifruti, Proteínas, Mercearia e outros, Bebidas, Lavanderia, Cozinha, Banheiro, Limpeza geral, Cabelos, Corpo, Higiene bucal, Cuidados pessoais", "grupo": "Alimentação | Limpeza | Higiene pessoal", "quantidade": número do peso/volume líquido por embalagem, "unidade": "g|kg|ml|L|un", "validade": "AAAA-MM-DD ou AAAA-MM se só mês/ano; vazio se não estiver legível", "local": "Armário|Geladeira|Freezer", "obs": "observações curtas, ex. dúvida em algum dígito",
  "nutricao": {"porcao": porção da tabela em g ou ml, "base": "g ou ml", "kcal": por 100 g/ml, "carb": g/100, "acucares": g/100, "prot": g/100, "gord": g/100, "gordSat": g/100, "fibra": g/100, "sodio": mg/100} ou null se a tabela nutricional não aparecer}
 Regras: NÃO invente. Na tabela nutricional use a coluna "100 g"/"100 ml"; se só houver a coluna da porção, converta para 100 (valor ÷ porção × 100). Campo ilegível = null. Se a validade não estiver legível, deixe "". Datas impressas como DD/MM/AA → 20AA. "VAL", "BB", "VENCE", "Válido até" indicam validade; "FAB" é fabricação (ignore).`;
-const P_NOTA = `Você lê cupons fiscais (NFC-e) de supermercados brasileiros: foto, print de tela (pode ser bem comprido) ou PDF. Pode haver várias imagens da MESMA nota, em sequência (partes de cima para baixo); se um item aparecer repetido na emenda entre duas imagens, conte só uma vez. Itens iguais em linhas diferentes da nota são compras separadas: mantenha cada linha. Responda SOMENTE JSON:
-{"mercado": "nome fantasia ou razão social", "data": "AAAA-MM-DD", "total": valor pago final, "desconto": desconto total ou 0, "itens": [{"nomeNota": "descrição como impressa", "produto": "nome genérico legível em português (ex.: Manteiga Italac 500 g)", "qtd": número, "un": "un|kg|g|L", "precoUnit": número, "total": valor do item, "desconto": desconto do item ou 0, "secao": "hortifruti|padaria|carnes|frios|mercearia|temperos|congelados|bebidas|limpeza|higiene|outros"}]}
-Regras: NÃO invente. Use ponto decimal. "qtd" é a quantidade da linha (para itens pesados, em kg, ex.: 0.452). "precoUnit" é o valor unitário impresso (VL UNIT). Se um valor estiver ilegível, use null. Se a imagem não for uma nota fiscal, responda {"erro": "não é nota fiscal"}.`;
+const P_NOTA = `Você lê cupons fiscais (NFC-e / DANFE NFC-e / cupom SAT) de supermercados brasileiros: foto, print de tela (pode ser bem comprido) ou PDF. Notas "emitidas em contingência" ou "pendentes de autorização" também são notas válidas: leia normalmente. Pode haver várias imagens da MESMA nota, em sequência (partes de cima para baixo); se um item aparecer repetido na emenda entre duas imagens, conte só uma vez. Itens iguais em linhas diferentes da nota são compras separadas: mantenha cada linha. Responda SOMENTE JSON:
+{"mercado": "nome fantasia ou razão social", "cnpj": "", "data": "AAAA-MM-DD", "total": valor a pagar final, "desconto": desconto total ou 0, "itens": [{"codigo": "código de barras/EAN impresso ou vazio", "nomeNota": "descrição como impressa", "produto": "nome genérico legível em português (ex.: Manteiga Italac 500 g)", "qtd": número, "un": "un|kg|g|L", "precoUnit": número, "total": valor da linha antes do desconto, "desconto": desconto do item ou 0, "secao": "hortifruti|padaria|carnes|frios|mercearia|temperos|congelados|bebidas|limpeza|higiene|outros"}]}
+Regras: NÃO invente. Use ponto decimal. A descrição pode continuar na linha de baixo (ex.: "CAJU" / "PERA"): junte. "qtd" é a quantidade da linha (para itens pesados, em kg, ex.: 0.452). "precoUnit" é o VL UNIT impresso. Uma linha "DESCONTO" logo abaixo de um item é o desconto DAQUELE item (use o valor em R$, positivo). Data impressa DD/MM/AA → 20AA. Se um valor estiver ilegível, use null. Se a imagem não for uma nota fiscal, responda {"erro": "motivo curto"}.`;
+// Plano B quando o JSON falha: uma linha por item, separada por ponto e vírgula
+const P_NOTA_TXT = `Transcreva os itens deste cupom fiscal brasileiro, um por linha, no formato exato:
+ITEM;descrição;quantidade;unidade;valor unitário;valor total;desconto
+Use vírgula decimal como na nota. Depois dos itens, escreva as linhas:
+MERCADO;nome
+DATA;DD/MM/AAAA
+TOTAL;valor a pagar
+Não escreva mais nada.`;
+// ---------- Leitura de nota SEM IA: texto copiado do site da SEFAZ, do e-mail ou do PDF ----------
+const nBR = v => { if (v == null) return null; const t = String(v).replace(/[R$\s]/g, ''); if (!t) return null; const n = Number(/,\d{1,3}$/.test(t) ? t.replace(/\./g, '').replace(',', '.') : t.replace(/,/g, '')); return isNaN(n) ? null : n; };
+function dataBR(t) { const m = /(\d{2})\/(\d{2})\/(\d{2,4})/.exec(t || ''); if (!m) return ''; const y = m[3].length === 2 ? '20' + m[3] : m[3]; return `${y}-${m[2]}-${m[1]}`; }
+function parseNotaTexto(txt) {
+  const T = String(txt || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ');
+  const L = T.split('\n').map(l => l.trim()).filter(Boolean);
+  const itens = []; let cur = null;
+  const unRe = '(UN|UND|UNID|KG|G|L|LT|ML|PC|PCT|CX|FD|DZ|BD|SC|GF|FR)';
+  // Formato 1 (cupom impresso/PDF): "001 7896018513334 PATE CELLIER 500G" + linha "1UN 21,99 21,99"
+  const ini = /^(\d{3})\s+(?:(\d{8,14})\s+)?(.+)$/;
+  const qtdLinha = new RegExp('^(.*?)\\s*(\\d+(?:[.,]\\d+)?)\\s*' + unRe + '\\s*[xX]?\\s*(\\d+[.,]\\d{2,3})\\s+(\\d+[.,]\\d{2})\\s*$', 'i');
+  for (const l of L) {
+    let m;
+    if ((m = ini.exec(l)) && !/^\d{3}\s+\d{1,2}[.,]\d/.test(l)) {
+      const resto = m[3]; const q = qtdLinha.exec(resto);
+      cur = { codigo: m[2] || '', nomeNota: (q ? q[1] : resto).trim(), desconto: 0 };
+      if (q) Object.assign(cur, { qtd: nBR(q[2]), un: q[3], precoUnit: nBR(q[4]), total: nBR(q[5]) });
+      itens.push(cur); continue;
+    }
+    if (cur && cur.total == null && (m = qtdLinha.exec(l))) {
+      if (m[1]) cur.nomeNota += ' ' + m[1].trim();
+      Object.assign(cur, { qtd: nBR(m[2]), un: m[3], precoUnit: nBR(m[4]), total: nBR(m[5]) }); continue;
+    }
+    if (cur && /^DESCONTO/i.test(l)) { const d = /R\$\s*-?\s*(\d+[.,]\d{2})/i.exec(l) || /-\s*(\d+[.,]\d{2})(?!\s*%)/.exec(l); if (d) cur.desconto = nBR(d[1]); continue; }
+    if (cur && cur.total == null && !/^(Qtde|Valor|FORMA|CART|DINH|PIX|TOTAL)/i.test(l) && l.length < 60) { cur.nomeNota += ' ' + l; continue; }
+  }
+  // Formato 2 (página de consulta da SEFAZ): "NOME (Código: 123) Qtde.:1 UN: UN Vl. Unit.: 21,99 Vl. Total 21,99"
+  if (!itens.length) {
+    const re = /([^\n(]+?)\s*\(\s*C[óo]digo:\s*(\d*)\s*\)\s*Qtde\.?:\s*([\d.,]+)\s*UN:\s*(\w+)\s*Vl\.?\s*Unit\.?:\s*([\d.,]+)\s*Vl\.?\s*Total\s*([\d.,]+)/gi;
+    let m;
+    while ((m = re.exec(T))) itens.push({ codigo: m[2], nomeNota: m[1].trim(), qtd: nBR(m[3]), un: m[4], precoUnit: nBR(m[5]), total: nBR(m[6]), desconto: 0 });
+  }
+  // Formato 3 (plano B da IA): ITEM;descrição;qtd;un;unit;total;desconto
+  if (!itens.length) L.filter(l => /^ITEM;/i.test(l)).forEach(l => { const c = l.split(';'); itens.push({ nomeNota: c[1], qtd: nBR(c[2]), un: c[3], precoUnit: nBR(c[4]), total: nBR(c[5]), desconto: nBR(c[6]) || 0 }); });
+  itens.forEach(i => { i.nomeNota = i.nomeNota.replace(/\s+/g, ' ').trim(); i.produto = i.nomeNota; i.un = /^k/i.test(i.un || '') ? 'kg' : 'un'; });
+  const tot = /Valor\s*a\s*Pagar\s*R?\$?:?\s*([\d.,]+)/i.exec(T) || /^TOTAL;([\d.,]+)/mi.exec(T) || /TOTAL\s*R\$\s*([\d.,]+)/i.exec(T);
+  const merc = /^MERCADO;(.+)$/mi.exec(T)?.[1] || L.find(l => /(LTDA|S\.?\/?A\.?|EIRELI|ME|COMERCIO|SUPERMERCADO|ATACAD)/i.test(l) && !/CNPJ/i.test(l)) || '';
+  const desc = itens.reduce((a, i) => a + (i.desconto || 0), 0);
+  return { mercado: merc.trim(), data: dataBR(/^DATA;(.+)$/mi.exec(T)?.[1] || T), total: tot ? nBR(tot[1]) : null, desconto: r2(desc), itens };
+}
+// QR code da NFC-e (Chrome do Android tem leitor nativo) — dá o link da consulta na SEFAZ
+async function lerQR(file) {
+  try { if (!('BarcodeDetector' in window) || ehPdf(file)) return null; const bmp = await createImageBitmap(file); const r = await new BarcodeDetector({ formats: ['qr_code'] }).detect(bmp); return r.find(x => /^https?:\/\//.test(x.rawValue))?.rawValue || null; } catch { return null; }
+}
 
 // ---------------- Lista de compras ----------------
 function listasTodas() { return [{ id: 'principal', nome: 'Casa', icone: '🏡' }, ...S.data.listas.sort((a, b) => (a.nome || '').localeCompare(b.nome || ''))]; }
@@ -599,7 +680,7 @@ function formCompra(c = null) {
   c.itens = (c.itens || []).map(normalizarItem);
   let notaArqs = [];
   sheet(ed ? 'Editar compra' : 'Registrar compra', `
-    ${ed ? '' : `<button class="btn sec" style="width:100%;margin-bottom:10px" id="foto">📷 Ler foto/print da nota</button>`}
+    ${ed ? '' : `<div class="two" style="margin-bottom:10px"><button class="btn sec" id="foto">📷 Ler foto/print da nota</button><button class="btn ghost" id="colar">📋 Colar texto da nota</button></div>`}
     <div id="lendo" class="small mute hide"></div>
     <div class="two"><label class="f"><span>Mercado</span><input id="mercado" value="${esc(c.mercado)}" list="mercados"></label><label class="f"><span>Data</span><input id="data" type="date" value="${esc(c.data)}"></label></div>
     <datalist id="mercados">${mercadosConhecidos().map(m => `<option value="${esc(m)}">`).join('')}</datalist>
@@ -639,21 +720,44 @@ function formCompra(c = null) {
     });
     $('#add', b).onclick = () => { ler(); c.itens.push({ produto: '', qtd: 1, un: 'un', precoUnit: null, total: null, desconto: 0 }); redesenha(); const ult = b.querySelector('#itens [data-n]:last-child [data-k="produto"]'); ult?.focus(); };
     soma();
+    const aplicar = (r, origem) => {
+      if (r.erro) throw new Error('A IA não reconheceu uma nota fiscal na imagem (' + r.erro + ').');
+      if (!(r.itens || []).length) throw new Error('Nenhum item encontrado. Confira se a foto está nítida e inteira.');
+      $('#mercado', b).value = r.mercado || $('#mercado', b).value; if (/^\d{4}-\d{2}-\d{2}$/.test(r.data || '')) $('#data', b).value = r.data;
+      $('#total', b).value = r.total ?? ''; $('#desconto', b).value = r.desconto || '';
+      c.itens = r.itens.map(normalizarItem); redesenha();
+      return `✅ ${origem}: ${c.itens.length} itens. Confira itens e valores antes de salvar (a soma abaixo ajuda a achar erro).`;
+    };
+    const falha = (L, e, extra = '') => {
+      L.innerHTML = `⚠️ ${esc(e.message)} <button class="btn sm sec" id="tentar">Tentar de novo</button> <button class="btn sm ghost" id="colar2">📋 Colar texto</button>${extra}
+        ${e.tecnico || e.bruto ? `<details class="small mute" style="margin-top:6px"><summary>Detalhes técnicos</summary>${esc(e.tecnico || '')}${e.bruto ? '<br>Resposta: ' + esc(String(e.bruto).slice(0, 400)) : ''}<br>Histórico completo em Mais → Diagnóstico da IA.</details>` : ''}`;
+      $('#tentar', b).onclick = () => $('#foto', b).click(); $('#colar2', b).onclick = () => $('#colar', b).click();
+    };
+    $('#colar', b) && ($('#colar', b).onclick = () => {
+      sheet('Colar texto da nota', `<p class="small mute" style="margin-top:0">Abra a nota pelo QR code (site da SEFAZ), pelo e-mail ou pelo PDF, selecione tudo, copie e cole aqui. A leitura é feita no próprio celular, sem IA.</p>
+        <textarea id="txt" rows="9" class="search" placeholder="Cole aqui o texto da nota…"></textarea><div id="tr" class="small" style="margin:6px 0"></div><button class="btn" style="width:100%" id="ok">Ler texto</button>`, (b2, c2) => {
+        $('#ok', b2).onclick = () => { const L = $('#lendo', b); try { const r = parseNotaTexto($('#txt', b2).value); const msg = aplicar(r, 'Texto lido'); c2(); L.classList.remove('hide'); L.innerHTML = msg; } catch (e) { $('#tr', b2).innerHTML = '⚠️ ' + esc(e.message) + ' Formatos aceitos: cupom (001 … 1UN 21,99 21,99) e página da SEFAZ (Código / Qtde / Vl. Unit.).'; } };
+      });
+    });
     $('#foto', b) && ($('#foto', b).onclick = async () => {
       const fs = await obterFotos({ titulo: 'Foto da nota', max: 6, pdf: true, dica: 'Nota comprida: tire em partes, de cima para baixo (“Mais uma foto”), ou envie o print inteiro. Também aceita o PDF da NFC-e.', botao: 'Ler nota' }); if (!fs.length) return;
       const L = $('#lendo', b); L.classList.remove('hide'); L.innerHTML = '<span class="spin"></span> Lendo a nota… (notas grandes podem levar até 1 minuto)';
       $('#foto', b).disabled = true;
+      const qr = (await Promise.all(fs.map(lerQR))).find(Boolean);
+      const linkQR = qr ? ` <a class="btn sm ghost" href="${esc(qr)}" target="_blank" rel="noopener">🔗 Abrir nota na SEFAZ</a>` : '';
       try {
         const urls = await Promise.all(fs.map(notaParaIA));
-        const r = await gemini(P_NOTA, urls);
-        if (r.erro) throw new Error('A IA não reconheceu uma nota fiscal na imagem (' + r.erro + ').');
-        if (!(r.itens || []).length) throw new Error('A IA não encontrou itens. Confira se a foto está nítida e inteira.');
         notaArqs = fs;
-        $('#mercado', b).value = r.mercado || ''; if (/^\d{4}-\d{2}-\d{2}$/.test(r.data || '')) $('#data', b).value = r.data;
-        $('#total', b).value = r.total ?? ''; $('#desconto', b).value = r.desconto || '';
-        c.itens = r.itens.map(normalizarItem); redesenha();
-        L.innerHTML = `✅ Nota lida: ${c.itens.length} itens. Confira itens e valores antes de salvar.`;
-      } catch (e) { L.innerHTML = `⚠️ ${esc(e.message)} <button class="btn sm sec" id="tentar">Tentar de novo</button>`; $('#tentar', b).onclick = () => $('#foto', b).click(); }
+        let r;
+        try { r = await gemini(P_NOTA, urls, { tarefa: 'nota' }); }
+        catch (e1) {
+          if (!(e1.bruto || /formato|cortada/i.test(e1.message))) throw e1;
+          L.innerHTML = '<span class="spin"></span> Primeira leitura veio fora do formato — tentando de outro jeito…';
+          const txt = await gemini(P_NOTA_TXT, urls, { json: false, tarefa: 'nota-texto' });
+          r = parseNotaTexto(txt);
+        }
+        L.innerHTML = aplicar(r, 'Nota lida') + linkQR;
+      } catch (e) { falha(L, e, linkQR); }
       finally { $('#foto', b).disabled = false; }
     });
     $('#salvar', b).onclick = async e => {
@@ -705,6 +809,8 @@ function vMais() {
     <label class="f"><span>Chave da API</span><input id="gk" type="password" value="${esc(p.geminiKey || '')}" placeholder="AIza…"></label>
     <label class="f"><span>Modelo (opcional — vazio = escolher automaticamente o Flash mais novo)</span><input id="gm" value="${esc(p.geminiModelo || '')}" placeholder="automático"></label>
     <div class="row"><button class="btn sec" id="gSalvar">Salvar</button><button class="btn ghost" id="gTestar">Testar</button><span class="small mute" id="gRes"></span></div></div>
+  <div class="card row" id="diagIA" style="cursor:pointer"><div class="e" style="font-size:26px">🩺</div><div class="grow"><h3 style="margin:0">Diagnóstico da IA</h3><div class="small mute">Últimas leituras: modelo, tempo, erros (copie e mande se algo falhar)</div></div><span>›</span></div>
+  <div class="card row" id="tabFat" style="cursor:pointer"><div class="e" style="font-size:26px">🍳</div><div class="grow"><h3 style="margin:0">Fatores de cocção e correção</h3><div class="small mute">Tabela de referência (Guia Prático… 2023) + os medidos por vocês</div></div><span>›</span></div>
   <div class="card"><h3>💾 Dados</h3><div class="row wrap"><button class="btn ghost sm" id="exp">Exportar backup (JSON)</button><button class="btn ghost sm" id="imp">Importar backup</button></div>
 </div>
   <div class="card"><h3>👤 Conta</h3><p class="small" style="margin-top:0">${esc(S.user?.displayName || '')} · ${esc(S.user?.email || '')}${DB.local ? ' <span class="badge b-amb">modo local — sem nuvem</span>' : ''}</p>
@@ -727,7 +833,7 @@ function montarMais(v) {
   $('#gTestar').onclick = async () => { modeloCache = null; const k = $('#gk').value.trim(); if (!k) return; $('#gRes').innerHTML = '<span class="spin"></span>'; try { const m = $('#gm').value.trim() || await modeloGemini(k); const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(k)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ parts: [{ text: 'Responda só: ok' }] }] }) }); const j = await r.json(); $('#gRes').textContent = j.error ? '⚠️ ' + j.error.message : `✅ funcionando (${m})`; } catch (e) { $('#gRes').textContent = '⚠️ ' + e.message; } };
   $('#exp').onclick = async () => {
     const out = { versao: VERSAO, exportado: new Date().toISOString() };
-    for (const c of COLS) out[c] = S.data[c].filter(d => c !== 'config' || d.id !== 'privado');
+    for (const c of [...COLS, ...COLS_NOVAS, ...COLS_JANELA]) out[c] = S.data[c].filter(d => c !== 'config' || d.id !== 'privado');
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' })); a.download = `casa-backup-${iso(new Date())}.json`; a.click();
   };
   $('#imp').onclick = async () => {
@@ -735,12 +841,16 @@ function montarMais(v) {
     i.onchange = async () => { try { const j = JSON.parse(await i.files[0].text()); await importar(j); } catch (e) { toast('Arquivo inválido: ' + e.message); } }; i.click();
   };
   $('#sair').onclick = () => DB.logout();
+  $('#diagIA').onclick = () => { const l = JSON.parse(localStorage.getItem('ia-log') || '[]'); const txt = l.map(x => `${x.quando} · ${x.tarefa} · ${x.modelo} · ${x.ok ? 'OK' : 'ERRO'}${x.seg != null ? ' · ' + x.seg + ' s' : ''}${x.envioKB ? ' · ' + x.envioKB + ' kB' : ''}${x.fim ? ' · ' + x.fim : ''}${x.codigo != null ? ' · código ' + x.codigo : ''}${x.erro ? ' · ' + x.erro : ''}${x.inicio ? '\n   ' + x.inicio : ''}`).join('\n');
+    sheet('Diagnóstico da IA', `<p class="small mute" style="margin-top:0">Versão ${VERSAO} · modelo escolhido: ${esc(modeloCache || 'ainda não consultado')}${modelosConta.length ? ' · disponíveis: ' + esc(modelosConta.join(', ')) : ''}</p><pre style="white-space:pre-wrap;font-size:11.5px;background:var(--card);padding:8px;border-radius:10px;max-height:55vh;overflow:auto">${esc(txt || 'Nenhuma chamada registrada neste aparelho.')}</pre><div class="row"><button class="btn sec" id="cp">Copiar</button><button class="btn ghost" id="lz">Limpar</button></div>`, (b, close) => { $('#cp', b).onclick = async () => { await navigator.clipboard.writeText(`Despensa Lagares ${VERSAO}\n` + txt); toast('Copiado'); }; $('#lz', b).onclick = () => { localStorage.removeItem('ia-log'); close(); }; }); };
+  $('#tabFat').onclick = async () => { const B = await base(); const med = cfg().ic || {}; const nomeMed = Object.entries(med).filter(([, v]) => v).map(([k, v]) => `<tr><td>${esc(ALIM_REF.find(a => a.id === k)?.nome || k)}</td><td class="n"><b>${fmtN(v, 2)}</b></td></tr>`).join('');
+    sheet('Fatores de cocção e correção', `<input class="search" id="fq" placeholder="Filtrar (ex.: arroz, frango)"><div id="fl"></div>`, b => { const des = () => { const q = norm($('#fq', b).value); const f = l => l.filter(([n]) => !q || norm(n).includes(q)).map(([n, v]) => `<tr><td>${esc(n)}</td><td class="n"><b>${fmtN(v, 2)}</b></td></tr>`).join(''); $('#fl', b).innerHTML = `${nomeMed ? `<h2>Medidos por vocês</h2><table class="t">${nomeMed}</table>` : ''}<h2>Fator de cocção (peso pronto ÷ peso cru)</h2><table class="t">${f(B.FCY)}</table><h2>Fator de correção (peso bruto ÷ peso limpo)</h2><table class="t">${f(B.FC)}</table><p class="small mute">Fonte: ${esc(B.FONTE_FATORES)}. Os fatores variam com corte, método, tempo e ponto — use como referência e meça em casa quando puder.</p>`; }; $('#fq', b).oninput = des; des(); }); };
   $('#instalar').onclick = () => sheet('Instalar no celular', `<p><b>Android (Chrome):</b> menu ⋮ → <i>Instalar app</i> ou <i>Adicionar à tela inicial</i>.</p><p><b>iPhone (Safari):</b> botão Compartilhar → <i>Adicionar à Tela de Início</i>.</p><p><b>Computador (Chrome/Edge):</b> ícone de instalar na barra de endereço.</p>${deferredPrompt ? '<button class="btn" id="inst">Instalar agora</button>' : ''}`, (b) => { $('#inst', b) && ($('#inst', b).onclick = () => deferredPrompt.prompt()); });
 }
 window.__importar = j => importar(j);
 async function importar(j) {
   const ops = [];
-  for (const c of COLS) (j[c] || []).forEach(d => { const { id, ...rest } = d; ops.push({ c, id: id || uid(), data: rest }); });
+  for (const c of [...COLS, ...COLS_NOVAS, ...COLS_JANELA]) (j[c] || []).forEach(d => { const { id, ...rest } = d; ops.push({ c, id: id || uid(), data: rest }); });
   (j.notas || []).forEach(d => { const { id, ...rest } = d; ops.push({ c: 'notas', id: id || uid(), data: rest }); });
   await DB.batch(ops); toast(`${ops.length} registros importados`);
 }
@@ -754,8 +864,8 @@ async function galeria() {
 }
 
 // ---------------- Render e eventos ----------------
-const TITULOS = { lista: 'Lista de compras', despensa: 'Despensa', compras: 'Compras e preços', ia: 'Assistente', mais: 'Mais' };
-function htmlDaAba() { return S.tab === 'lista' ? vLista() : S.tab === 'despensa' ? vDespensa() : S.tab === 'compras' ? vCompras() : S.tab === 'ia' ? vIA() : vMais(); }
+const TITULOS = { lista: 'Lista de compras', despensa: 'Despensa', compras: 'Compras e preços', comida: 'Comida', ia: 'Assistente', mais: 'Mais' };
+function htmlDaAba() { return S.tab === 'lista' ? vLista() : S.tab === 'despensa' ? vDespensa() : S.tab === 'compras' ? vCompras() : S.tab === 'comida' ? vComida() : S.tab === 'ia' ? vIA() : vMais(); }
 function partes(html) {
   const i = html.indexOf('<!--HEAD-->'), j = html.indexOf('<!--BODY-->');
   return i < 0 || j < 0 ? null : { pre: html.slice(0, i), head: html.slice(i, j), body: html.slice(j) };
@@ -773,6 +883,7 @@ function render() {
   v.innerHTML = p ? `<div id="vPre">${p.pre}</div><div id="vHead">${p.head}</div><div id="vBody">${p.body}</div>` : html;
   if (S.tab === 'mais') montarMais(v);
   if (S.tab === 'ia') montarIA(v);
+  if (S.tab === 'comida') montarComida(v);
   atualizarSelos();
   window.scrollTo(0, y);
 }
@@ -788,7 +899,7 @@ const agendar = () => {
   if (renderPend) return; renderPend = true;
   requestAnimationFrame(() => {
     renderPend = false;
-    if (digitando()) { if (['mais', 'ia'].includes(S.tab)) { renderAdiado = true; return; } if (document.activeElement.closest('#vHead')) return renderParcial(); renderAdiado = true; return; }
+    if (digitando()) { if (['mais', 'ia', 'comida'].includes(S.tab)) { renderAdiado = true; return; } if (document.activeElement.closest('#vHead')) return renderParcial(); renderAdiado = true; return; }
     render();
   });
 };
@@ -834,6 +945,7 @@ function ligarEventos() {
     else if (a === 'perfilEdit') editarPerfil(id);
     else if (a === 'mercado') modoMercado();
     else if (a === 'anotar') anotarPreco();
+    else if (a.startsWith('f:')) acaoComida(a.slice(2), el, e);
   });
 }
 
@@ -851,6 +963,12 @@ function assinar() {
     if (err.code === 'permission-denied' && !semAcesso) { semAcesso = true; const em = S.user?.email; DB.logout(); $('#loginMsg').textContent = `A conta ${em} não tem acesso a esta casa. Entre com o e-mail autorizado.`; }
     else toast('Erro de acesso: ' + err.code);
   })));
+  // Coleções da v1.4: se as regras do Firestore não permitirem, avisa sem sair da conta.
+  const erroNova = c => err => { S.semColecao = [...new Set([...(S.semColecao || []), c])]; console.warn('coleção', c, err); if (S.tab === 'comida') agendar(); };
+  const cb = c => docs => { S.data[c] = docs; agendar(); };
+  COLS_NOVAS.forEach(c => unsubs.push(DB.sub(c, cb(c), erroNova(c))));
+  const desde = iso(new Date(Date.now() - 60 * 864e5));
+  COLS_JANELA.forEach(c => unsubs.push(DB.subDesde(c, 'data', desde, cb(c), erroNova(c))));
 }
 window.addEventListener('online', () => setSync(true, 'em tempo real'));
 window.addEventListener('offline', () => setSync(false, 'offline · salva ao voltar'));
@@ -920,31 +1038,44 @@ function refKg(nome, pu, un) {
 }
 
 // ---------- Perfis ----------
-const ATIV = [[1.2, 'Sedentário'], [1.375, 'Leve (1–3x/sem)'], [1.55, 'Moderado (3–5x/sem)'], [1.725, 'Intenso (6–7x/sem)'], [1.9, 'Muito intenso']];
+// Fator de atividade (FA) multiplica a TMB → gasto energético total (GET). Faixas usuais de planejamento (FAO/OMS; IOM/DRI).
+const ATIV = [[1.2, 'Sedentário / repouso'], [1.3, 'Pouca atividade (ex.: recuperação de lesão, rotina leve)'], [1.375, 'Leve (1–3 treinos/sem)'], [1.55, 'Moderado (3–5 treinos/sem)'], [1.6, 'Rotina esportiva (≈5–6 sessões/sem)'], [1.725, 'Intenso (treino diário)'], [1.9, 'Muito intenso / trabalho braçal + treino']];
+// Altura aceita em cm ou em metros (1,69 → 169). Retorna { erro } quando algum dado está fora da faixa.
+function alturaCm(v) { const h = num(v); return h == null ? null : h < 3 ? Math.round(h * 100) : h; }
 function sugerirMetas(p) {
-  const w = num(p.peso), h = num(p.altura), a = num(p.idade); if (!w || !h || !a || !p.sexo) return null;
+  const w = num(p.peso), h = alturaCm(p.altura), a = num(p.idade);
+  if (!w || !h || !a || !p.sexo) return { erro: 'Preencha sexo, idade, peso e altura.' };
+  if (w < 30 || w > 250) return { erro: 'Peso fora da faixa (30–250 kg). Confira se está em kg.' };
+  if (h < 120 || h > 230) return { erro: 'Altura fora da faixa. Use centímetros (ex.: 169) ou metros (1,69).' };
+  if (a < 14 || a > 100) return { erro: 'Idade fora da faixa (14–100 anos).' };
   const tmb = 10 * w + 6.25 * h - 5 * a + (p.sexo === 'M' ? 5 : -161); // Mifflin-St Jeor (1990)
-  const kcal = Math.round(tmb * (num(p.atividade) || 1.2));
-  const prot = Math.round(w * (num(p.protKg) || 0.8)); // RDA 0,8 g/kg (IOM/DRI)
-  const gord = Math.round(kcal * 0.30 / 9);              // dentro da faixa 20–35% (AMDR, IOM 2005)
+  const fa = num(p.atividade) || 1.2;
+  const get = tmb * fa;
+  const kcal = Math.round(get * (1 + (num(p.ajuste) || 0) / 100) / 10) * 10;
+  const prot = Math.round(w * (num(p.protKg) || 0.8));
+  const gord = num(p.gordKg) ? Math.round(w * num(p.gordKg)) : Math.round(kcal * (num(p.gordPct) || 30) / 100 / 9);
   const carb = Math.round((kcal - prot * 4 - gord * 9) / 4);
   const fibra = Math.round(kcal / 1000 * 14);            // 14 g/1000 kcal (IOM)
-  return { kcal, prot, carb, gord, fibra, tmb: Math.round(tmb) };
+  return { kcal, prot, carb, gord, fibra, tmb: Math.round(tmb), get: Math.round(get), fa, h, abaixoTMB: kcal < tmb, carbNeg: carb < 0 };
 }
+const tmbDe = p => { const r = sugerirMetas(p || {}); return r.erro ? null : r.tmb; };
 function vPerfis() {
   const ps = S.data.perfis;
   const eu = meuPerfil();
   return `<h2>Perfis</h2>${!eu ? `<div class="alert">Você ainda não tem perfil. <button class="btn sm" data-act="perfilEdit" data-id="${esc(S.user?.uid)}">Criar meu perfil</button></div>` : ''}
-  ${ps.map(p => { const m = p.metas || {}; return `<div class="card row" data-act="perfilEdit" data-id="${esc(p.id)}" style="cursor:pointer">
+  ${ps.map(p => { const m = p.metas || {}; const tmb = tmbDe(p); const baixo = m.kcal && tmb && m.kcal < tmb; return `<div class="card row" data-act="perfilEdit" data-id="${esc(p.id)}" style="cursor:pointer">
     ${p.foto ? `<img src="${esc(p.foto)}" referrerpolicy="no-referrer" class="thumb" style="border-radius:50%">` : `<div class="e" style="font-size:30px">🙂</div>`}
-    <div class="grow"><b>${esc(p.nome || p.email)}</b>${p.id === S.user?.uid ? ' <span class="badge b-grn">você</span>' : ''}
-    <div class="small mute">${m.kcal ? `${fmtN(m.kcal, 0)} kcal · P ${fmtN(m.prot, 0)} g · C ${fmtN(m.carb, 0)} g · G ${fmtN(m.gord, 0)} g · Fibra ${fmtN(m.fibra, 0)} g /dia` : 'metas diárias não definidas'}</div></div><span>›</span></div>`; }).join('')}`;
+    <div class="grow"><b>${esc(p.nome || p.email)}</b>${p.id === S.user?.uid ? ' <span class="badge b-grn">você</span>' : ''}${p.planoAtivo ? ` <span class="badge b-blu">${esc(p.planoAtivo)}</span>` : ''}
+    <div class="small mute">${m.kcal ? `${fmtN(m.kcal, 0)} kcal · P ${fmtN(m.prot, 0)} g · C ${fmtN(m.carb, 0)} g · G ${fmtN(m.gord, 0)} g · Fibra ${fmtN(m.fibra, 0)} g /dia` : 'metas diárias não definidas'}</div>
+    ${baixo ? `<div class="small" style="color:var(--red)">⚠️ Meta abaixo do metabolismo basal estimado (${fmtN(tmb, 0)} kcal). Toque para recalcular.</div>` : ''}</div><span>›</span></div>`; }).join('')}`;
 }
 function montarPerfis(v) { }
 function editarPerfil(id) {
   const souEu = id === S.user?.uid;
   const p = S.data.perfis.find(x => x.id === id) || { nome: S.user?.displayName || '', email: S.user?.email || '', foto: S.user?.photoURL || '', metas: {} };
   const m = p.metas || {};
+  let planos = structuredClone(p.planos || []), planoAtivo = p.planoAtivo || '';
+  const fa = num(p.atividade) || 1.2;
   sheet(souEu ? 'Meu perfil' : 'Perfil de ' + esc(p.nome), `
     <div class="row" style="margin-bottom:10px">${p.foto ? `<img src="${esc(p.foto)}" referrerpolicy="no-referrer" class="thumb" style="border-radius:50%;width:64px;height:64px">` : '<div style="font-size:48px">🙂</div>'}
       <div class="grow">${souEu ? `<button class="btn ghost sm" id="fotoG">Usar foto do Google</button>` : ''}<div class="small mute">${esc(p.email || '')}</div></div></div>
@@ -952,35 +1083,62 @@ function editarPerfil(id) {
     <div class="three"><label class="f"><span>Sexo</span><select id="sexo"><option value="">—</option><option value="M" ${p.sexo === 'M' ? 'selected' : ''}>Masculino</option><option value="F" ${p.sexo === 'F' ? 'selected' : ''}>Feminino</option></select></label>
       <label class="f"><span>Idade</span><input id="idade" inputmode="numeric" value="${esc(p.idade ?? '')}"></label>
       <label class="f"><span>Peso (kg)</span><input id="peso" inputmode="decimal" value="${esc(p.peso ?? '')}"></label></div>
-    <div class="two"><label class="f"><span>Altura (cm)</span><input id="altura" inputmode="numeric" value="${esc(p.altura ?? '')}"></label>
-      <label class="f"><span>Atividade física</span><select id="atividade">${ATIV.map(([f, t]) => `<option value="${f}" ${num(p.atividade) === f ? 'selected' : ''}>${t}</option>`).join('')}</select></label></div>
-    <label class="f"><span>Proteína (g por kg de peso/dia) — 0,8 é a recomendação mínima para adultos (RDA); valores maiores são comuns para quem treina</span><input id="protKg" inputmode="decimal" value="${esc(p.protKg ?? 0.8)}"></label>
+    <div class="two"><label class="f"><span>Altura (cm — ex.: 169)</span><input id="altura" inputmode="decimal" value="${esc(p.altura ?? '')}"></label>
+      <label class="f"><span>Cintura (cm, opcional)</span><input id="cintura" inputmode="decimal" value="${esc(p.cintura ?? '')}"></label></div>
+    <label class="f"><span>Fator de atividade (multiplica o metabolismo basal)</span><select id="atividade">${ATIV.map(([f, t]) => `<option value="${f}" ${Math.abs(fa - f) < 0.001 ? 'selected' : ''}>${String(f).replace('.', ',')} — ${t}</option>`).join('')}${ATIV.some(([f]) => Math.abs(fa - f) < 0.001) ? '' : `<option value="${fa}" selected>${String(fa).replace('.', ',')} — personalizado</option>`}<option value="outro">Outro valor…</option></select></label>
+    <div class="three"><label class="f"><span>Ajuste sobre o gasto (%) — 0 = manter; −10 = déficit leve</span><input id="ajuste" inputmode="decimal" value="${esc(p.ajuste ?? 0)}"></label>
+      <label class="f"><span>Proteína (g/kg/dia)</span><input id="protKg" inputmode="decimal" value="${esc(p.protKg ?? 0.8)}"></label>
+      <label class="f"><span>Gordura (% das kcal)</span><input id="gordPct" inputmode="decimal" value="${esc(p.gordPct ?? 30)}"></label></div>
+    <p class="small mute" style="margin-top:-4px">Proteína: 0,8 g/kg é o mínimo para adultos (RDA); 1,6–2,2 g/kg é comum para quem treina e quer preservar massa muscular. Gordura: faixa recomendada 20–35% das kcal (IOM).</p>
     <button class="btn sec" style="width:100%;margin-bottom:10px" id="sug">Calcular sugestão de metas</button>
-    <div id="sugRes" class="small mute"></div>
+    <div id="sugRes" class="small"></div>
     <h2>Metas diárias</h2>
+    <div class="chips" id="planos"></div>
     <div class="three">${[['kcal', 'kcal'], ['prot', 'Proteína (g)'], ['carb', 'Carboidrato (g)'], ['gord', 'Gordura (g)'], ['fibra', 'Fibra (g)']].map(([k, t]) => `<label class="f"><span>${t}</span><input data-meta="${k}" inputmode="decimal" value="${esc(m[k] ?? '')}"></label>`).join('')}</div>
-    <p class="small mute">Base do cálculo: gasto basal pela equação de Mifflin-St Jeor × fator de atividade; proteína pelo g/kg informado; gordura 30% das kcal e carboidrato o restante (dentro das faixas 20–35% e 45–65% do IOM/DRI); fibra 14 g/1000 kcal. São estimativas populacionais — ajuste com nutricionista se tiver orientação individual.</p>
+    <div id="conf" class="small mute" style="margin:-2px 0 8px"></div>
+    <p class="small mute">Base do cálculo: metabolismo basal (TMB) pela equação de Mifflin-St Jeor × fator de atividade = gasto diário (GET); ajuste % opcional; proteína pelo g/kg; gordura pelo % das kcal; carboidrato o restante; fibra 14 g/1000 kcal. São estimativas de planejamento — calibre pela tendência do peso em 2–3 semanas e, se tiver orientação individual, use os valores do seu nutricionista (digite direto nos campos ou salve como plano).</p>
     <button class="btn" style="width:100%" id="ok">Salvar perfil</button>`, (b, close) => {
     let foto = p.foto || '';
     $('#fotoG', b) && ($('#fotoG', b).onclick = () => { foto = S.user?.photoURL || ''; b.querySelector('.thumb, div[style*="font-size:48px"]').outerHTML = foto ? `<img src="${esc(foto)}" referrerpolicy="no-referrer" class="thumb" style="border-radius:50%;width:64px;height:64px">` : '<div>Sem foto na conta Google</div>'; });
-    const ler = () => ({ nome: $('#nome', b).value.trim(), sexo: $('#sexo', b).value, idade: num($('#idade', b).value), peso: num($('#peso', b).value), altura: num($('#altura', b).value), atividade: num($('#atividade', b).value), protKg: num($('#protKg', b).value) });
+    $('#atividade', b).onchange = e => { if (e.target.value !== 'outro') return; const v = num(prompt('Fator de atividade (ex.: 1,275)')); if (v && v >= 1 && v <= 2.5) { e.target.insertAdjacentHTML('afterbegin', `<option value="${v}">${String(v).replace('.', ',')} — personalizado</option>`); e.target.value = String(v); } else e.target.value = String(fa); };
+    const ler = () => ({ nome: $('#nome', b).value.trim(), sexo: $('#sexo', b).value, idade: num($('#idade', b).value), peso: num($('#peso', b).value), altura: alturaCm($('#altura', b).value), cintura: num($('#cintura', b).value), atividade: num($('#atividade', b).value), ajuste: num($('#ajuste', b).value) ?? 0, protKg: num($('#protKg', b).value), gordPct: num($('#gordPct', b).value) });
+    const metasCampos = () => { const o = {}; b.querySelectorAll('[data-meta]').forEach(x => o[x.dataset.meta] = num(x.value)); return o; };
+    const conferir = () => { const o = metasCampos(); const calc = (o.prot || 0) * 4 + (o.carb || 0) * 4 + (o.gord || 0) * 9; const tmb = tmbDe(ler()); $('#conf', b).innerHTML = o.kcal ? `Soma dos macros: ${fmtN(calc, 0)} kcal (4/4/9 kcal por g)${Math.abs(calc - o.kcal) > o.kcal * 0.05 ? ' <span style="color:var(--amb)">— difere da meta de kcal</span>' : ' ✓'}${tmb && o.kcal < tmb ? ` · <span style="color:var(--red)">abaixo da TMB (${fmtN(tmb, 0)} kcal)</span>` : ''}` : ''; };
+    const desenhaPlanos = () => { $('#planos', b).innerHTML = planos.map((pl, n) => `<button class="chip ${pl.nome === planoAtivo ? 'on' : ''}" data-pl="${n}">${esc(pl.nome)} · ${fmtN(pl.kcal, 0)}</button>`).join('') + `<button class="chip" id="plNovo">＋ Salvar como plano</button>${planos.length ? '<button class="chip" id="plDel">🗑️</button>' : ''}`; };
+    $('#planos', b).onclick = e => {
+      const x = e.target.closest('[data-pl]');
+      if (x) { const pl = planos[+x.dataset.pl]; planoAtivo = pl.nome; ['kcal', 'prot', 'carb', 'gord', 'fibra'].forEach(k => { const i = b.querySelector(`[data-meta="${k}"]`); i.value = pl[k] ?? ''; }); desenhaPlanos(); conferir(); return; }
+      if (e.target.id === 'plNovo') { const n = (prompt('Nome do plano (ex.: Recuperação, Rotina completa)') || '').trim(); if (!n) return; planos = planos.filter(x => x.nome !== n); planos.push({ nome: n, ...metasCampos() }); planoAtivo = n; desenhaPlanos(); }
+      if (e.target.id === 'plDel' && planoAtivo) { planos = planos.filter(x => x.nome !== planoAtivo); planoAtivo = ''; desenhaPlanos(); }
+    };
+    b.addEventListener('input', e => { if (e.target.matches('[data-meta]')) conferir(); });
     $('#sug', b).onclick = () => {
-      const r = sugerirMetas(ler()); if (!r) { $('#sugRes', b).textContent = 'Preencha sexo, idade, peso e altura.'; return; }
-      Object.entries(r).forEach(([k, v]) => { const i = b.querySelector(`[data-meta="${k}"]`); if (i) i.value = v; });
-      $('#sugRes', b).innerHTML = `Gasto basal estimado: <b>${r.tmb} kcal</b> · gasto diário: <b>${r.kcal} kcal</b>. Metas preenchidas abaixo — pode editar.`;
+      const pr = ler(); const r = sugerirMetas(pr); if (r.erro) { $('#sugRes', b).innerHTML = `<span style="color:var(--red)">${esc(r.erro)}</span>`; return; }
+      if (num($('#altura', b).value) < 3) $('#altura', b).value = r.h;
+      ['kcal', 'prot', 'carb', 'gord', 'fibra'].forEach(k => { const i = b.querySelector(`[data-meta="${k}"]`); if (i) i.value = r[k]; });
+      $('#sugRes', b).innerHTML = `<div class="card" style="background:var(--pril)">Metabolismo basal (TMB): <b>${fmtN(r.tmb, 0)} kcal</b><br>Gasto diário (TMB × ${fmtN(r.fa, 3)}): <b>${fmtN(r.get, 0)} kcal</b><br>Meta${pr.ajuste ? ` (${pr.ajuste > 0 ? '+' : ''}${fmtN(pr.ajuste, 0)}%)` : ''}: <b>${fmtN(r.kcal, 0)} kcal</b> — campos preenchidos abaixo, pode editar.${r.abaixoTMB ? '<br><span style="color:var(--red)">⚠️ A meta ficou abaixo da TMB — reduza o déficit.</span>' : ''}${r.carbNeg ? '<br><span style="color:var(--red)">⚠️ Proteína + gordura passam da meta de kcal — revise os percentuais.</span>' : ''}</div>`;
+      planoAtivo = ''; desenhaPlanos(); conferir();
     };
     $('#ok', b).onclick = async () => {
-      const metas = {}; b.querySelectorAll('[data-meta]').forEach(x => metas[x.dataset.meta] = num(x.value));
-      await DB.set('perfis', id, { ...ler(), metas, foto, email: p.email || (souEu ? S.user?.email : '') }); close(); toast('Perfil salvo');
+      const metas = metasCampos();
+      await DB.set('perfis', id, { ...ler(), metas, planos, planoAtivo, foto, email: p.email || (souEu ? S.user?.email : '') }); close(); toast('Perfil salvo');
     };
+    desenhaPlanos(); conferir();
   });
 }
 
 // ---------- Calculadora: quanto comprar ----------
 // Proteína/100 g crua: TACO 4ª ed. (NEPA/UNICAMP). Fator de cocção: medido por vocês (peso pronto ÷ peso cru).
-const ALIM_REF = [
-  { id: 'patinho', nome: 'Carne bovina, patinho s/ gordura, crua (TACO)', prot: 21.7, kcal: 133 },
-  { id: 'frango', nome: 'Frango, peito s/ pele, cru (TACO)', prot: 21.5 }
+const ALIM_REF = [ // proteína/kcal por 100 g cru (TACO 4ª ed.); fcy = fator de cocção de referência (Guia Prático… 2023)
+  { id: 'patinho', nome: 'Carne bovina, patinho s/ gordura, crua (TACO)', prot: 21.7, kcal: 133, fcy: 0.74, fcyNome: 'patinho moído, refogado' },
+  { id: 'frango', nome: 'Frango, peito s/ pele, cru (TACO)', prot: 21.5, kcal: 119, fcy: 0.82, fcyNome: 'peito (filé), grelhado' },
+  { id: 'coxao', nome: 'Carne bovina, coxão mole s/ gordura, crua (TACO)', prot: 21.2, kcal: 169 },
+  { id: 'acem', nome: 'Carne bovina, acém moído, cru (TACO)', prot: 19.4, kcal: 137 },
+  { id: 'lombo', nome: 'Porco, lombo, cru (TACO)', prot: 22.6, kcal: 176, fcy: 0.90, fcyNome: 'lombo, cozido' },
+  { id: 'arroz', nome: 'Arroz tipo 1, cru (TACO)', prot: 7.2, kcal: 358, fcy: 2.86, fcyNome: 'arroz branco, cozido' },
+  { id: 'feijaoc', nome: 'Feijão carioca, cru (TACO)', prot: 20.0, kcal: 329, fcy: 1.81, fcyNome: 'cozido com caldo' },
+  { id: 'feijaop', nome: 'Feijão preto, cru (TACO)', prot: 21.3, kcal: 324, fcy: 1.89, fcyNome: 'cozido com caldo' },
+  { id: 'macarrao', nome: 'Macarrão de trigo, cru (TACO)', prot: 10.0, kcal: 371, fcy: 2.44, fcyNome: 'espaguete nº 8, cozido' }
 ];
 function alimentosCalc() {
   const desp = S.data.despensa.filter(d => !d.descartado && d.nutricao?.prot != null).map(d => ({ id: 'd:' + d.id, nome: `${d.produto}${d.marca ? ' · ' + d.marca : ''} (rótulo)`, prot: d.nutricao.prot, kcal: d.nutricao.kcal }));
@@ -995,14 +1153,14 @@ function vCalcCompra() {
     <div class="seg" id="ccModo" style="margin:6px 0 8px"><button data-v="meta" class="on">Pela meta de proteína</button><button data-v="porcao">Pela porção no prato</button></div>
     <div id="ccMeta"><label class="f"><span>Quanto da proteína diária virá deste alimento? (%) — você define</span><input id="ccPct" inputmode="numeric" value="40"></label></div>
     <div id="ccPor" class="hide"><div class="two"><label class="f"><span>Porção pronta por refeição (g)</span><input id="ccPorc" inputmode="numeric" placeholder="ex.: 120"></label><label class="f"><span>Refeições/dia com ele</span><input id="ccRef" inputmode="numeric" value="1"></label></div></div>
-    <label class="f"><span>Fator de cocção (peso pronto ÷ peso cru) — <a href="#" id="ccMedir">medir</a></span><input id="ccIC" inputmode="decimal" placeholder="ex.: medido em casa"></label>
+    <label class="f"><span>Fator de cocção (peso pronto ÷ peso cru) — <a href="#" id="ccMedir">medir</a></span><input id="ccIC" inputmode="decimal" placeholder="ex.: medido em casa"><span class="small mute" id="ccICn" style="display:block;margin-top:2px"></span></label>
     <div id="ccRes" class="alert" style="background:var(--pril);color:var(--ink)">Preencha os campos.</div>
     <p class="small mute" style="margin:0">Proteína de referência: Tabela TACO 4ª ed. (NEPA/UNICAMP) ou rótulo do produto. O fator de cocção muda com corte, método e ponto — por isso é medido por vocês e fica salvo por alimento.</p></div>`;
 }
 function montarCalcCompra(v) {
   const ics = cfg().ic || {};
   let modo = 'meta';
-  const setAl = () => { const a = alimentosCalc().find(x => x.id === $('#ccAl').value); $('#ccProt').value = a?.prot ?? ''; $('#ccIC').value = ics[$('#ccAl').value] ?? ''; calc(); };
+  const setAl = () => { const a = alimentosCalc().find(x => x.id === $('#ccAl').value); $('#ccProt').value = a?.prot ?? ''; const med = ics[$('#ccAl').value]; $('#ccIC').value = med ?? a?.fcy ?? ''; $('#ccICn').innerHTML = med != null ? 'fator medido por vocês ✓' : a?.fcy ? `fator de referência (${esc(a.fcyNome)} — Guia Prático de Pré-preparo e Preparo, 2023). Meça o de vocês para mais precisão.` : 'sem fator de referência — meça em casa'; calc(); };
   const calc = () => {
     const prot = num($('#ccProt').value), dias = num($('#ccDias').value) || 0, ic = num($('#ccIC').value);
     const pes = [...v.querySelectorAll('#ccPes input:checked')].map(x => S.data.perfis.find(p => p.id === x.value)).filter(Boolean);
@@ -1052,34 +1210,58 @@ function contextoCasa() {
   return JSON.stringify({ hoje: iso(new Date()), usuarioAtual: S.user?.displayName, perfis: perf, fatoresCoccaoMedidos: cfg().ic || {}, referenciasTACO: ALIM_REF, despensa: desp, precos, listaDeCompras: lista });
 }
 const SISTEMA = `Você é o assistente da casa de Matheus e Maria Júlia (app "Despensa Lagares"). Responda em português do Brasil, de forma curta e prática (listas e números).
-Foco: compras, despensa, validade, preços, nutrição e quantidades a comprar.
-Regras: 1) Use primeiro os DADOS DA CASA (JSON abaixo): perfis e metas, despensa, rótulos nutricionais, preços e fatores de cocção medidos. 2) Para valores fora dos dados, use tabelas de referência reconhecidas (TACO/UNICAMP, TBCA/USP, DRI/IOM) e diga a fonte. 3) Nunca invente números: se não tiver certeza, diga claramente que é estimativa ou que não sabe e o que medir/conferir. 4) Mostre a conta (regra de 3) quando calcular quantidades. 5) Fator de cocção: use o medido pela casa; se não houver, avise que é estimativa genérica e sugira medir (peso pronto ÷ peso cru). 6) Não dê orientação médica individual; para dietas específicas, sugira nutricionista.`;
+Foco: compras, despensa, validade, preços, nutrição, diário de calorias, cardápio e quantidades a comprar.
+Regras: 1) Use primeiro os DADOS DA CASA (JSON abaixo): perfis e metas, diário e cardápio de hoje, pratos cadastrados, despensa, rótulos nutricionais, preços e fatores de cocção (medidos pela casa e da tabela de referência). 2) Para valores fora dos dados, use tabelas reconhecidas (TACO/UNICAMP, IBGE-POF, TBCA/USP, DRI/IOM) e diga a fonte. 3) Nunca invente números: se não tiver certeza, diga que é estimativa ou que não sabe e o que medir/conferir. 4) Mostre a conta quando calcular quantidades. 5) Fator de cocção: prefira o medido pela casa; senão use o da tabela de referência (fonte: Guia Prático de Indicadores de Pré-preparo e Preparo, 2023) e avise que varia com corte, método e ponto. 6) Não dê orientação médica individual; para dietas específicas, sugira nutricionista.
+FORMATO (obrigatório): texto simples com markdown leve (**negrito**, listas com "-", tabelas com |). NÃO use LaTeX, NÃO use $ ou $$, NÃO use \\frac, \\times nem \\text. Escreva contas assim: 2.500 g ÷ 0,74 = 3.378 g. Números no padrão brasileiro (vírgula decimal).`;
+// LaTeX que escapar do modelo vira texto legível
+function semLatex(t) {
+  let x = t.replace(/\\(?:text|mathrm|mathbf|textbf|operatorname)\s*\{([^{}]*)\}/g, '$1');
+  for (let k = 0; k < 5 && /\\[dt]?frac/.test(x); k++) x = x.replace(/\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, (m, a, b) => `${/[\s+\-×]/.test(a.trim()) ? '(' + a.trim() + ')' : a.trim()} ÷ ${/[\s+\-×]/.test(b.trim()) ? '(' + b.trim() + ')' : b.trim()}`);
+  return x.replace(/\\times/g, '×').replace(/\\cdot/g, '·').replace(/\\approx/g, '≈').replace(/\\div/g, '÷').replace(/\\le(q)?\b/g, '≤').replace(/\\ge(q)?\b/g, '≥').replace(/\\%/g, '%').replace(/\\left|\\right/g, '').replace(/\\[,;:! ]|\\quad|\\qquad/g, ' ').replace(/\\\\/g, ' ').replace(/[{}]/g, '').replace(/\s{2,}/g, ' ').trim();
+}
 function md(t) {
-  return esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/^#{1,4}\s*(.+)$/gm, '<b>$1</b>').replace(/^\s*[-*]\s+(.+)$/gm, '• $1').replace(/\n/g, '<br>');
+  t = String(t || '').replace(/\$\$([\s\S]+?)\$\$/g, (m, a) => '\n§MATH§' + semLatex(a) + '\n').replace(/\\\[([\s\S]+?)\\\]/g, (m, a) => '\n§MATH§' + semLatex(a) + '\n')
+    .replace(/\\\((.+?)\\\)/g, (m, a) => semLatex(a)).replace(/\$([^$\n]*\\[a-z]+[^$\n]*)\$/g, (m, a) => semLatex(a));
+  const inl = x => esc(x).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<i>$2</i>');
+  const L = t.split('\n'); let h = '', lista = null;
+  const fecha = () => { if (lista) { h += `</${lista}>`; lista = null; } };
+  for (let k = 0; k < L.length; k++) {
+    const l = L[k], s = l.trim();
+    if (s.startsWith('§MATH§')) { fecha(); h += `<div class="mdm">${esc(s.slice(6))}</div>`; continue; }
+    if (/^\|.*\|$/.test(s) && /^\|?\s*:?-{2,}/.test((L[k + 1] || '').trim())) {
+      fecha(); const cel = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      h += `<table class="t mdt"><tr>${cel(s).map(c => `<th>${inl(c)}</th>`).join('')}</tr>`; k++;
+      while (k + 1 < L.length && /^\|.*\|$/.test(L[k + 1].trim())) { k++; h += `<tr>${cel(L[k]).map(c => `<td>${inl(c)}</td>`).join('')}</tr>`; }
+      h += '</table>'; continue;
+    }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(s)) { fecha(); h += '<hr class="mdhr">'; continue; }
+    let m;
+    if ((m = /^#{1,6}\s+(.+)$/.exec(s))) { fecha(); h += `<div class="mdh">${inl(m[1])}</div>`; continue; }
+    if ((m = /^>\s?(.*)$/.exec(s))) { fecha(); h += `<div class="mdq">${inl(m[1])}</div>`; continue; }
+    if ((m = /^[-*•]\s+(.+)$/.exec(s))) { if (lista !== 'ul') { fecha(); h += '<ul class="mdl">'; lista = 'ul'; } h += `<li>${inl(m[1])}</li>`; continue; }
+    if ((m = /^(\d+)[.)]\s+(.+)$/.exec(s))) { if (lista !== 'ol') { fecha(); h += `<ol class="mdl" start="${m[1]}">`; lista = 'ol'; } h += `<li>${inl(m[2])}</li>`; continue; }
+    fecha(); h += s ? `<p class="mdp">${inl(l)}</p>` : '';
+  }
+  fecha(); return h;
 }
 function vIA() {
   const tem = !!cfg().privado?.geminiKey;
   const msgs = S.chat;
   return `${tem ? '' : `<div class="alert">Para usar o assistente, configure a chave do Gemini em <b>Mais → Chave da IA</b>.</div>`}
-  <div id="chat" class="list">${msgs.length ? msgs.map(m => `<div class="card" style="${m.role === 'user' ? 'background:var(--pril);margin-left:15%' : 'margin-right:5%'}">${m.role === 'user' ? esc(m.text) : md(m.text)}</div>`).join('') : `<div class="empty">Pergunte sobre compras, despensa, nutrição ou quantidades.<br><br>${['Quanto patinho comprar para 10 dias para nós dois?', 'O que vence nos próximos 30 dias e que receita dá para fazer?', 'Qual produto ficou mais caro que a média?', 'Monte uma lista de compras para a semana com base na despensa'].map(q => `<button class="chip" data-q="${esc(q)}" style="margin:3px;white-space:normal;text-align:left">${esc(q)}</button>`).join('')}</div>`}</div>
-  <div style="position:sticky;bottom:calc(70px + env(safe-area-inset-bottom));background:var(--bg);padding:8px 0">
+  <div id="chat" class="list" style="padding-bottom:150px">${msgs.length ? msgs.map(m => `<div class="card md" style="${m.role === 'user' ? 'background:var(--pril);margin-left:15%' : 'margin-right:5%'}">${m.role === 'user' ? esc(m.text) : md(m.text)}</div>`).join('') : `<div class="empty">Pergunte sobre compras, despensa, nutrição, cardápio ou quantidades.<br><br>${['Quanto patinho comprar para 10 dias para nós dois?', 'Quanto ainda posso comer hoje de proteína e calorias?', 'O que vence nos próximos 30 dias e que receita dá para fazer?', 'Qual produto ficou mais caro que a média?'].map(q => `<button class="chip" data-q="${esc(q)}" style="margin:3px;white-space:normal;text-align:left">${esc(q)}</button>`).join('')}</div>`}</div>
+  <div id="composer">
     <div class="row"><textarea id="pergunta" class="search grow" rows="2" placeholder="Sua pergunta…"></textarea><button class="btn" id="enviar">Enviar</button></div>
     ${msgs.length ? '<button class="btn ghost sm" id="limpar" style="margin-top:6px">Limpar conversa</button>' : ''}</div>`;
 }
 function montarIA(v) {
+  const nav = $('#nav'); $('#composer').style.bottom = (nav ? nav.offsetHeight : 64) + 'px';
   const enviar = async (q) => {
     q = (q || $('#pergunta').value).trim(); if (!q) return;
-    S.chat.push({ role: 'user', text: q }); S.chat.push({ role: 'model', text: '⏳ pensando…' }); render();
+    S.chat.push({ role: 'user', text: q }); S.chat.push({ role: 'model', text: '⏳ pensando…' }); render(); window.scrollTo(0, document.body.scrollHeight);
     try {
-      const key = cfg().privado?.geminiKey; if (!key) throw new Error('Configure a chave do Gemini em Mais → Chave da IA.');
-      const model = await modeloGemini(key);
       const contents = S.chat.slice(0, -1).slice(-12).map(m => ({ role: m.role, parts: [{ text: m.text }] }));
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ systemInstruction: { parts: [{ text: SISTEMA + '\n\nDADOS DA CASA:\n' + contextoCasa() }] }, contents, generationConfig: { temperature: 0.3 } })
-      });
-      const j = await r.json(); if (j.error) throw new Error(j.error.message);
-      S.chat[S.chat.length - 1].text = j.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '(sem resposta)';
+      const dados = await contextoCasaCompleto();
+      S.chat[S.chat.length - 1].text = await gemini(null, [], { json: false, contents, system: SISTEMA + '\n\nDADOS DA CASA:\n' + dados, temperature: 0.3, maxTokens: 8192, tarefa: 'assistente' }) || '(sem resposta)';
     } catch (e) { S.chat[S.chat.length - 1].text = '⚠️ ' + e.message; }
     localStorage.setItem('chat', JSON.stringify(S.chat.slice(-30))); render();
     window.scrollTo(0, document.body.scrollHeight);
@@ -1244,4 +1426,426 @@ function modoMercado() {
     };
   });
   return close;
+}
+
+// ================= v1.4: Comida — diário de calorias, cardápio e pratos =================
+// Base de alimentos (TACO + IBGE) e fatores de cocção ficam em alimentos.js, carregado só quando precisa.
+let BASE = null;
+async function base() {
+  if (!BASE) {
+    const m = await import('./alimentos.js');
+    const ix = Object.fromEntries(m.CAMPOS.map((c, i) => [c, i]));
+    BASE = { ...m, ix, lista: m.ALIMENTOS.map(a => ({ a, n: norm(a[1]) })) };
+  }
+  return BASE;
+}
+const NK = ['kcal', 'prot', 'carb', 'gord', 'fibra', 'sat', 'acucar', 'col', 'na', 'k', 'ca', 'fe', 'mg', 'zn', 'p', 'vitc'];
+const NUTRI = { kcal: ['Energia', 'kcal', 0], prot: ['Proteína', 'g', 1], carb: ['Carboidrato', 'g', 1], gord: ['Gordura', 'g', 1], fibra: ['Fibra', 'g', 1], sat: ['Gord. saturada', 'g', 1], acucar: ['Açúcares', 'g', 1], col: ['Colesterol', 'mg', 0], na: ['Sódio', 'mg', 0], k: ['Potássio', 'mg', 0], ca: ['Cálcio', 'mg', 0], fe: ['Ferro', 'mg', 1], mg: ['Magnésio', 'mg', 0], zn: ['Zinco', 'mg', 1], p: ['Fósforo', 'mg', 0], vitc: ['Vitamina C', 'mg', 1] };
+const REFEICOES = [['cafe', 'Café da manhã', '☕'], ['lanche1', 'Lanche da manhã', '🍎'], ['almoco', 'Almoço', '🍛'], ['lanche2', 'Lanche da tarde', '🥪'], ['jantar', 'Jantar', '🍲'], ['ceia', 'Lanche da noite / snacks', '🌙']];
+const CATP = [['cafe', 'Café da manhã', '☕'], ['almoco', 'Almoço', '🍛'], ['jantar', 'Jantar', '🍲'], ['lanche', 'Lanche', '🥪'], ['snack', 'Snack', '🍫']];
+const SLOT_CAT = { cafe: ['cafe'], lanche1: ['lanche', 'snack'], almoco: ['almoco'], lanche2: ['lanche', 'snack'], jantar: ['jantar', 'almoco'], ceia: ['snack', 'lanche'] };
+const nomeRef = k => REFEICOES.find(r => r[0] === k)?.[1] || k;
+const CORES = { kcal: 'var(--amb)', carb: 'var(--blu)', prot: 'var(--pur)', gord: '#e07b1a' };
+
+// ---- Alimentos de cada origem → formato único { ref, nome, fonte, p100, porcao? } ----
+function alimDaBase(a) { const B = BASE; const p100 = {}; NK.forEach(k => { const i = B.ix[k]; p100[k] = i == null ? null : a[i]; }); return { ref: 'b:' + a[0], nome: a[1], fonte: B.FONTES[a[2]], p100 }; }
+function alimDaDespensa(d) { const n = d.nutricao || {}; return { ref: 'd:' + d.id, nome: `${d.produto}${d.marca ? ' · ' + d.marca : ''}`, fonte: 'Rótulo (despensa)', porcao: n.porcao || null, p100: { kcal: n.kcal ?? null, prot: n.prot ?? null, carb: n.carb ?? null, gord: n.gord ?? null, fibra: n.fibra ?? null, sat: n.gordSat ?? null, acucar: n.acucares ?? null, na: n.sodio ?? null } }; }
+function alimMeu(a) { return { ref: 'm:' + a.id, nome: `${a.nome}${a.marca ? ' · ' + a.marca : ''}`, fonte: a.fonte || 'Meus alimentos', porcao: a.porcao || null, p100: a.p100 || {} }; }
+function totPrato(pr) { const t = soma(pr.itens || []); const n = num(pr.porcoes) || 1; const g = t.g / n; const p100 = {}; NK.forEach(k => p100[k] = t.n[k] == null || !t.g ? null : t.n[k] / t.g * 100); return { g, porcao: Object.fromEntries(NK.map(k => [k, t.n[k] == null ? null : t.n[k] / n])), p100, falta: t.falta }; }
+function alimPrato(pr) { const t = totPrato(pr); return { ref: 'prato:' + pr.id, nome: pr.nome, fonte: 'Meu prato', prato: true, porcao: Math.round(t.g), p100: t.p100 }; }
+// Soma de itens { g, p100 } → totais; "falta" conta itens sem dado para cada nutriente
+function soma(itens) {
+  const n = {}, falta = {}; let g = 0;
+  NK.forEach(k => { n[k] = 0; falta[k] = 0; });
+  itens.forEach(i => { const q = num(i.g) || 0; g += q; NK.forEach(k => { const v = i.p100?.[k]; if (v == null) falta[k]++; else n[k] += v * q / 100; }); });
+  NK.forEach(k => { if (falta[k] === itens.length && itens.length) n[k] = null; });
+  return { g, n, falta, qtd: itens.length };
+}
+const kcalDe = i => i.p100?.kcal == null ? null : i.p100.kcal * (num(i.g) || 0) / 100;
+
+// ---- Busca ----
+const PARADAS = new Set(['de', 'da', 'do', 'das', 'dos', 'com', 'e', 'a', 'o', 'em', 'ao', 'na', 'no', 'sem']);
+const toks = q => norm(q).split(/[^a-z0-9]+/).filter(t => t && !PARADAS.has(t));
+function pontos(n, ts, parcial = false) {
+  const ok = ts.filter(t => n.includes(t)).length;
+  if (!ts.length || (parcial ? ok / ts.length < 0.6 : ok < ts.length)) return -1;
+  let sc = ok * 2; if (n.startsWith(ts[0])) sc += 3;
+  ts.forEach(t => { if (new RegExp('(^|[^a-z])' + t).test(n)) sc += 1; });
+  return sc - n.length / 50;
+}
+const uso = () => { try { return JSON.parse(localStorage.getItem('usoAlim') || '{}'); } catch { return {}; } };
+function contarUso(f) { const u = uso(); u[f.ref] = (u[f.ref] || 0) + 1; localStorage.setItem('usoAlim', JSON.stringify(u)); let r = JSON.parse(localStorage.getItem('recAlim') || '[]').filter(x => x.ref !== f.ref); r.unshift(f); localStorage.setItem('recAlim', JSON.stringify(r.slice(0, 25))); }
+async function buscarAlimentos(q, { soBase = false, parcial = false, max = 40 } = {}) {
+  await base(); const ts = toks(q); if (!ts.length) return [];
+  const u = uso(), res = [];
+  const add = (f, nome, extra = 0) => { const sc = pontos(norm(nome), ts, parcial); if (sc >= 0) res.push({ f, sc: sc + extra + Math.min(u[f.ref] || 0, 6) * 0.6 }); };
+  if (!soBase) {
+    S.data.pratos.forEach(p => add(alimPrato(p), p.nome, 2));
+    S.data.alimentos.forEach(a => add(alimMeu(a), `${a.nome} ${a.marca || ''}`, 1.5));
+    S.data.despensa.filter(d => !d.descartado && d.nutricao?.kcal != null).forEach(d => add(alimDaDespensa(d), `${d.produto} ${d.marca || ''}`, 1));
+  }
+  BASE.lista.forEach(({ a, n }) => { const sc = pontos(n, ts, parcial); if (sc >= 0) res.push({ f: a, base: true, sc: sc + (a[2] === 'T' ? 0.3 : 0) + Math.min(u['b:' + a[0]] || 0, 6) * 0.6 }); });
+  res.sort((x, y) => y.sc - x.sc);
+  return res.slice(0, max).map(r => r.base ? alimDaBase(r.f) : r.f);
+}
+
+// ---- Documentos do dia (diário e cardápio) ----
+const pessoaAtual = () => S.ui.fPessoa || S.user?.uid;
+const dataAtual = () => S.ui.fData || iso(new Date());
+const idDia = (pessoa, data) => `${pessoa}_${data}`;
+S.fCache = {};
+function docDia(col, pessoa = pessoaAtual(), data = dataAtual()) {
+  const id = idDia(pessoa, data);
+  const d = S.data[col].find(x => x.id === id) || S.fCache[col + id];
+  if (d) return d;
+  const desde = iso(new Date(Date.now() - 60 * 864e5));
+  if (data < desde && !(col + id in S.fCache)) { S.fCache[col + id] = null; DB.get(col, id).then(x => { S.fCache[col + id] = x || { id, vazio: true }; agendar(); }).catch(() => { }); }
+  return null;
+}
+async function salvarDia(col, campos, pessoa = pessoaAtual(), data = dataAtual()) {
+  const id = idDia(pessoa, data);
+  await DB.set(col, id, { uid: pessoa, data, ...campos });
+  if (S.fCache[col + id] !== undefined) S.fCache[col + id] = { id, uid: pessoa, data, ...(S.fCache[col + id] || {}), ...campos };
+}
+const itensDiario = (pessoa, data) => docDia('diario', pessoa, data)?.itens || [];
+const perfilDe = uid => S.data.perfis.find(p => p.id === uid) || null;
+function deslocarData(d, dias) { const x = dataVal(d); x.setDate(x.getDate() + dias); return iso(x); }
+function rotuloData(d) {
+  const h = iso(new Date()); if (d === h) return 'Hoje'; if (d === deslocarData(h, -1)) return 'Ontem'; if (d === deslocarData(h, 1)) return 'Amanhã';
+  return dataVal(d).toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: 'short' });
+}
+
+// ---- Desenho: anéis e barras ----
+function anel(pct, cor, tam, esp, centro) {
+  const r = (tam - esp) / 2, C = 2 * Math.PI * r, p = Math.max(0, Math.min(1, pct || 0));
+  return `<div class="anel" style="width:${tam}px;height:${tam}px"><svg width="${tam}" height="${tam}" viewBox="0 0 ${tam} ${tam}"><circle cx="${tam / 2}" cy="${tam / 2}" r="${r}" fill="none" stroke="var(--line)" stroke-width="${esp}"/><circle cx="${tam / 2}" cy="${tam / 2}" r="${r}" fill="none" stroke="${pct > 1.05 ? 'var(--red)' : cor}" stroke-width="${esp}" stroke-linecap="round" stroke-dasharray="${C * p} ${C}" transform="rotate(-90 ${tam / 2} ${tam / 2})"/></svg><div class="anel-c">${centro}</div></div>`;
+}
+function painelMetas(t, metas, { compacto = false } = {}) {
+  const m = metas || {};
+  const kc = t.n.kcal || 0, mk = num(m.kcal);
+  const resto = mk ? mk - kc : null;
+  const macro = (k, nome) => { const v = t.n[k] || 0, mm = num(m[k]); return `<div class="mac">${anel(mm ? v / mm : 0, CORES[k], compacto ? 54 : 74, compacto ? 6 : 8, `<b>${mm ? fmtN(v / mm * 100, 0) + '%' : fmtN(v, 0)}</b>`)}<div class="small"><b>${fmtN(v, 0)}</b>${mm ? `<span class="mute">/${fmtN(mm, 0)} g</span>` : ' g'}</div><div class="small mute">${nome}</div></div>`; };
+  if (compacto) return `<div class="card painel fixo"><div class="row"><div class="grow"><div class="small mute">Total do cardápio</div><b style="font-size:20px">${fmtN(kc, 0)} kcal</b>${mk ? ` <span class="small mute">de ${fmtN(mk, 0)}</span><div class="bar"><i style="width:${Math.min(100, kc / mk * 100)}%;background:${kc > mk * 1.05 ? 'var(--red)' : 'var(--amb)'}"></i></div><div class="small ${resto < 0 ? '' : 'mute'}" style="${resto < 0 ? 'color:var(--red)' : ''}">${resto >= 0 ? `faltam ${fmtN(resto, 0)} kcal` : `${fmtN(-resto, 0)} kcal acima`}</div>` : ''}</div></div>
+    <div class="macs">${macro('carb', 'Carboidratos')}${macro('prot', 'Proteína')}${macro('gord', 'Gorduras')}</div></div>`;
+  return `<div class="card painel"><div class="row" style="justify-content:space-around;text-align:center">
+    <div><div style="font-size:22px">🍴</div><b style="font-size:22px">${fmtN(kc, 0)}</b><div class="small mute">Comido</div></div>
+    ${anel(mk ? kc / mk : 0, 'var(--amb)', 132, 12, mk ? `<b style="font-size:28px">${fmtN(Math.abs(resto), 0)}</b><div class="small mute">${resto >= 0 ? 'Restam' : 'Acima'}</div>` : '<div class="small mute">sem meta</div>')}
+    <div><div style="font-size:22px">🎯</div><b style="font-size:22px">${mk ? fmtN(mk, 0) : '—'}</b><div class="small mute">Meta</div></div></div>
+    <div class="macs">${macro('carb', 'Carboidratos')}${macro('prot', 'Proteína')}${macro('gord', 'Gorduras')}</div>
+    <div class="small mute" style="text-align:center;margin-top:4px">Fibra ${fmtN(t.n.fibra, 0)}${num(m.fibra) ? '/' + fmtN(m.fibra, 0) : ''} g · Sódio ${fmtN(t.n.na, 0)} mg${!mk ? ' · <a href="#" data-act="f:perfil">definir metas no perfil</a>' : ''}</div></div>`;
+}
+function tabelaMicro(t) {
+  return `<details class="card" style="padding:10px"><summary style="font-weight:600">🔬 Micronutrientes e detalhes do dia</summary><table class="t" style="margin-top:8px">${NK.filter(k => !['kcal', 'prot', 'carb', 'gord'].includes(k)).map(k => { const [n, u, d] = NUTRI[k]; return `<tr><td>${n}</td><td class="n"><b>${t.n[k] == null ? '—' : fmtN(t.n[k], d)}</b> ${u}</td><td class="n small mute">${t.falta[k] ? `sem dado em ${t.falta[k]} de ${t.qtd} itens` : ''}</td></tr>`; }).join('')}</table>
+    <p class="small mute" style="margin:6px 0 0">Soma só dos itens que têm o dado (alimentos de rótulo e estimativas da IA costumam trazer só energia e macros). Referência de sódio: OMS recomenda menos de 2.000 mg/dia para adultos.</p></details>`;
+}
+
+// ---- Tela ----
+function vComida() {
+  const ps = S.data.perfis, pessoa = pessoaAtual(), data = dataAtual(), modo = S.ui.fModo;
+  const perf = perfilDe(pessoa);
+  let h = '';
+  if (S.semColecao?.length) h += `<div class="alert red">O banco ainda não permite gravar ${S.semColecao.join(', ')}. No Firebase (Firestore → Regras), libere essas coleções para os mesmos e-mails — ver README.</div>`;
+  if (ps.length > 1) h += `<div class="chips">${ps.map(p => `<button class="chip ${p.id === pessoa ? 'on' : ''}" data-act="f:pessoa" data-id="${esc(p.id)}">${esc((p.nome || p.email || '').split(' ')[0])}</button>`).join('')}</div>`;
+  h += `<div class="seg" style="margin-bottom:8px">${[['diario', '📒 Diário'], ['cardapio', '🗓️ Cardápio'], ['pratos', '🍽️ Pratos']].map(([k, t]) => `<button data-act="f:modo" data-id="${k}" class="${modo === k ? 'on' : ''}">${t}</button>`).join('')}</div>`;
+  if (modo !== 'pratos') h += `<div class="row datanav"><button class="btn ghost sm" data-act="f:dia" data-id="-1">‹</button><label class="grow" style="text-align:center;font-weight:650;position:relative">${rotuloData(data)} <span class="small mute">${fmtData(data)}</span><input type="date" id="fDataIn" value="${data}" style="position:absolute;inset:0;opacity:0"></label><button class="btn ghost sm" data-act="f:dia" data-id="1">›</button>${data !== iso(new Date()) ? '<button class="btn sec sm" data-act="f:hoje">Hoje</button>' : ''}</div>`;
+  if (!perf && modo !== 'pratos') h += `<div class="alert">Sem perfil para esta pessoa — as metas vêm do perfil. <button class="btn sm" data-act="f:perfil">Criar perfil</button></div>`;
+  if (modo === 'diario') h += vDiario(pessoa, data, perf);
+  else if (modo === 'cardapio') h += vCardapio(pessoa, data, perf);
+  else h += vPratos();
+  return h;
+}
+function vDiario(pessoa, data, perf) {
+  const itens = itensDiario(pessoa, data), t = soma(itens);
+  let h = painelMetas(t, perf?.metas);
+  const card = docDia('cardapio', pessoa, data);
+  const nCard = card ? Object.values(card.slots || {}).flat().length : 0;
+  if (nCard && !itens.length) h += `<div class="alert">Há um cardápio montado para este dia (${nCard} opções). <button class="btn sm" data-act="f:lancar">Lançar no diário</button></div>`;
+  REFEICOES.forEach(([k, nome, ic]) => {
+    const its = itens.map((x, n) => [x, n]).filter(([x]) => (x.refeicao || 'almoco') === k);
+    const kc = its.reduce((a, [x]) => a + (kcalDe(x) || 0), 0);
+    h += `<div class="card refc"><div class="row"><b class="grow">${ic} ${nome}</b>${its.length ? `<b>${fmtN(kc, 0)} kcal</b>` : ''}<button class="x" data-act="f:menuRef" data-id="${k}" title="Opções">⋯</button></div>
+      ${its.map(([x, n]) => `<div class="ali" data-act="f:item" data-id="${n}"><div class="grow"><div>${x.ia ? '🤖 ' : ''}${esc(x.nome)}</div><div class="small mute">${fmtN(x.g, 0)} g${x.p100?.prot != null ? ` · P ${fmtN(x.p100.prot * x.g / 100, 0)} · C ${fmtN((x.p100.carb || 0) * x.g / 100, 0)} · G ${fmtN((x.p100.gord || 0) * x.g / 100, 0)}` : ''}</div></div><span>${fmtN(kcalDe(x), 0)} kcal</span></div>`).join('')}
+      <button class="btn ghost sm addref" data-act="f:add" data-id="${k}">＋ Adicionar</button></div>`;
+  });
+  if (itens.length) h += tabelaMicro(t);
+  h += `<p class="small mute">Valores por 100 g: TACO 4ª ed. (NEPA/UNICAMP) e IBGE/POF 2008-2009, rótulos da despensa e seus alimentos. 🤖 = estimativa da IA por foto ou descrição (confira as gramas).</p>`;
+  return h;
+}
+function vCardapio(pessoa, data, perf) {
+  const c = docDia('cardapio', pessoa, data), slots = c?.slots || {};
+  const todos = Object.values(slots).flat().map(itemDoSlot);
+  let h = painelMetas(soma(todos), perf?.metas, { compacto: true });
+  if (!S.data.pratos.length) h += `<div class="alert">Cadastre primeiro as opções de pratos (aba <b>Pratos</b>) — café, almoço, jantar, lanches e snacks. Depois é só escolher aqui.</div>`;
+  REFEICOES.forEach(([k, nome, ic]) => {
+    const its = slots[k] || [];
+    const kc = its.reduce((a, x) => a + (kcalDe(itemDoSlot(x)) || 0), 0);
+    h += `<div class="card refc"><div class="row"><b class="grow">${ic} ${nome}</b>${its.length ? `<b>${fmtN(kc, 0)} kcal</b>` : ''}</div>
+      ${its.map((x, n) => { const i = itemDoSlot(x); return `<div class="ali" data-act="f:slotItem" data-id="${k}" data-n="${n}"><div class="grow"><div>${esc(x.nome)}${x.mult !== 1 ? ` <b>×${fmtN(x.mult, 2)}</b>` : ''}</div><div class="small mute">${fmtN(i.g, 0)} g · P ${fmtN((i.p100.prot || 0) * i.g / 100, 0)} · C ${fmtN((i.p100.carb || 0) * i.g / 100, 0)} · G ${fmtN((i.p100.gord || 0) * i.g / 100, 0)}</div></div><span>${fmtN(kcalDe(i), 0)} kcal</span></div>`; }).join('')}
+      <button class="btn ghost sm addref" data-act="f:escolher" data-id="${k}">＋ Escolher opção</button></div>`;
+  });
+  h += `<button class="btn" style="width:100%;margin-bottom:8px" data-act="f:lancar">✅ Lançar no diário</button><div class="row wrap"><button class="btn sec grow" data-act="f:copiarCard">📋 Copiar de outro dia</button>${todos.length ? '<button class="btn red" data-act="f:limparCard">Limpar</button>' : ''}</div>
+    <p class="small mute">O cardápio é o planejamento; o diário é o que foi comido. “Lançar no diário” copia as opções escolhidas para o diário do mesmo dia.</p>`;
+  return h;
+}
+// Item do cardápio: usa o prato atual (se ainda existir) × multiplicador; senão a cópia guardada
+function itemDoSlot(x) { const pr = S.data.pratos.find(p => p.id === x.pratoId); if (!pr) return { nome: x.nome, g: x.g, p100: x.p100 || {} }; const t = totPrato(pr); return { nome: pr.nome, g: t.g * (x.mult || 1), p100: t.p100, ref: 'prato:' + pr.id }; }
+function vPratos() {
+  const f = S.ui.fCat || 'todos';
+  const ps = S.data.pratos.filter(p => f === 'todos' || (p.cats || []).includes(f)).sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
+  let h = `<div class="chips"><button class="chip ${f === 'todos' ? 'on' : ''}" data-act="f:cat" data-id="todos">Todos (${S.data.pratos.length})</button>${CATP.map(([k, n, ic]) => `<button class="chip ${f === k ? 'on' : ''}" data-act="f:cat" data-id="${k}">${ic} ${n}</button>`).join('')}</div><div class="list">`;
+  if (!ps.length) h += `<div class="empty">Nenhum prato${f !== 'todos' ? ' nesta categoria' : ''}. Toque em ＋ para cadastrar uma opção (ex.: “Ovos mexidos com pão”, “Arroz, feijão e patinho”).</div>`;
+  ps.forEach(p => { const t = totPrato(p); h += `<div class="it" data-act="f:prato" data-id="${p.id}"><div class="e">${CATP.find(c => (p.cats || [])[0] === c[0])?.[2] || '🍽️'}</div><div class="grow"><div class="t">${esc(p.nome)}</div><div class="m">${(p.cats || []).map(c => CATP.find(x => x[0] === c)?.[1]).filter(Boolean).join(' · ')} — por porção ${fmtN(t.g, 0)} g: P ${fmtN(t.porcao.prot, 0)} · C ${fmtN(t.porcao.carb, 0)} · G ${fmtN(t.porcao.gord, 0)}</div></div><b>${fmtN(t.porcao.kcal, 0)}<span class="small mute"> kcal</span></b></div>`; });
+  return h + `</div><button class="fab" data-act="f:novoPrato">＋</button>`;
+}
+function montarComida(v) {
+  const di = $('#fDataIn', v); if (di) di.onchange = e => { if (e.target.value) { S.ui.fData = e.target.value; render(); } };
+  base().catch(() => { });
+}
+async function acaoComida(a, el, e) {
+  const id = el.dataset.id;
+  if (a === 'modo') { S.ui.fModo = id; render(); }
+  else if (a === 'pessoa') { S.ui.fPessoa = id; render(); }
+  else if (a === 'dia') { S.ui.fData = deslocarData(dataAtual(), +id); render(); }
+  else if (a === 'hoje') { S.ui.fData = null; render(); }
+  else if (a === 'perfil') { e.preventDefault(); editarPerfil(pessoaAtual()); }
+  else if (a === 'cat') { S.ui.fCat = id; render(); }
+  else if (a === 'add') adicionarNaRefeicao(id);
+  else if (a === 'item') editarItemDiario(+id);
+  else if (a === 'menuRef') menuRefeicao(id);
+  else if (a === 'novoPrato') editarPrato();
+  else if (a === 'prato') editarPrato(S.data.pratos.find(p => p.id === id));
+  else if (a === 'escolher') escolherOpcao(id);
+  else if (a === 'slotItem') editarSlot(id, +el.dataset.n);
+  else if (a === 'lancar') lancarCardapio();
+  else if (a === 'copiarCard') copiarCardapio();
+  else if (a === 'limparCard') duploToque(el, async () => { await salvarDia('cardapio', { slots: {} }); });
+}
+
+// ---- Porção: escolher gramas (ou porções de um prato) com prévia dos nutrientes ----
+function porcaoSheet(f, { g = null, titulo = null, botao = 'Adicionar', onOk, onRemover = null, refeicao = null } = {}) {
+  const pr = f.prato ? S.data.pratos.find(p => 'prato:' + p.id === f.ref) : null;
+  const gPorc = pr ? totPrato(pr).g : (num(f.porcao) || null);
+  let q = g ?? (pr ? gPorc : gPorc || 100);
+  const metas = perfilDe(pessoaAtual())?.metas || {};
+  sheet(titulo || esc(f.nome), `<p class="small mute" style="margin-top:0">${esc(f.fonte || '')}${f.p100?.kcal != null ? ` · ${fmtN(f.p100.kcal, 0)} kcal/100 g` : ''}</p>
+    ${pr ? `<label class="f"><span>Porções (1 porção = ${fmtN(gPorc, 0)} g)</span><div class="step"><button type="button" data-pq="-0.5">−</button><input id="pq" inputmode="decimal" value="${fmtN(q / gPorc, 2)}"><button type="button" data-pq="0.5">+</button></div></label>` : ''}
+    <label class="f"><span>Quantidade (g ou ml)</span><div class="row"><div class="step"><button type="button" data-dg="-10">−</button><input id="gq" inputmode="decimal" value="${fmtN(q, 1).replace('.', '')}"><button type="button" data-dg="10">+</button></div>
+      <div class="chips" style="padding:0">${[50, 100, 150, 200].map(x => `<button type="button" class="chip" data-g="${x}">${x}</button>`).join('')}${gPorc && !pr ? `<button type="button" class="chip" data-g="${gPorc}">porção ${fmtN(gPorc, 0)} g</button>` : ''}</div></div></label>
+    ${refeicao ? `<label class="f"><span>Refeição</span><select id="refq">${REFEICOES.map(([k, n]) => `<option value="${k}" ${k === refeicao ? 'selected' : ''}>${n}</option>`).join('')}</select></label>` : ''}
+    <div id="prev"></div>
+    <div class="row"><button class="btn grow" id="ok">${botao}</button>${onRemover ? '<button class="btn red" id="rm">Remover</button>' : ''}</div>`, (b, close) => {
+    const prev = () => {
+      const n = k => f.p100?.[k] == null ? null : f.p100[k] * q / 100;
+      $('#prev', b).innerHTML = `<table class="t">${['kcal', 'prot', 'carb', 'gord', 'fibra', 'na'].map(k => `<tr><td>${NUTRI[k][0]}</td><td class="n"><b>${n(k) == null ? '—' : fmtN(n(k), NUTRI[k][2])}</b> ${NUTRI[k][1]}</td><td class="n small mute">${num(metas[k]) && n(k) != null ? fmtN(n(k) / metas[k] * 100, 0) + '% da meta' : ''}</td></tr>`).join('')}</table>`;
+    };
+    const setQ = (v, fonte) => { q = Math.max(0, Math.round(v * 10) / 10); if (fonte !== 'g') $('#gq', b).value = fmtN(q, 1).replace('.', ''); if (pr && fonte !== 'p') $('#pq', b).value = fmtN(q / gPorc, 2); prev(); };
+    b.addEventListener('click', e => { const x = e.target.closest('[data-dg],[data-g],[data-pq]'); if (!x) return; if (x.dataset.g) setQ(+x.dataset.g); else if (x.dataset.dg) setQ(q + +x.dataset.dg); else setQ(Math.max(0.5, (num($('#pq', b).value) || 1) + +x.dataset.pq) * gPorc); });
+    $('#gq', b).oninput = e => setQ(num(e.target.value.replace(/\./g, '')) || 0, 'g');
+    $('#pq', b) && ($('#pq', b).oninput = e => setQ((num(e.target.value) || 0) * gPorc, 'p'));
+    $('#ok', b).onclick = () => { if (!q) return; onOk(q, $('#refq', b)?.value); close(); };
+    $('#rm', b) && ($('#rm', b).onclick = e => duploToque(e.target, () => { onRemover(); close(); }));
+    prev();
+  });
+}
+
+// ---- Escolher alimento: busca, foto, descrição, rótulo, manual ----
+function escolherAlimento({ titulo = 'Adicionar alimento', onPick, onVarios = null, comFoto = true }) {
+  const close = sheet(titulo, `<div class="seg wrap" id="ea" style="margin-bottom:8px"><button data-v="busca" class="on">🔎 Buscar</button>${comFoto ? '<button data-v="foto">📷 Foto do prato</button><button data-v="texto">✍️ Descrever</button>' : ''}<button data-v="rotulo">🏷️ Rótulo</button><button data-v="manual">➕ Novo</button></div>
+    <div id="eaBody"></div>`, (b, fechar) => {
+    const corpo = $('#eaBody', b);
+    const lista = fs => fs.length ? `<div class="list">${fs.map((f, n) => `<div class="it" data-pick="${n}"><div class="grow"><div class="t" style="font-weight:500">${esc(f.nome)}</div><div class="m">${esc(f.fonte || '')}${f.prato ? ` · porção ${fmtN(f.porcao, 0)} g` : ''}</div></div><span class="small">${f.p100?.kcal == null ? '—' : fmtN(f.p100.kcal, 0)}<span class="mute"> kcal/100g</span></span></div>`).join('')}</div>` : '<div class="empty">Nada encontrado. Tente outra palavra (ex.: “arroz cozido”, “patinho grelhado”) ou cadastre em ➕ Novo.</div>';
+    let atuais = [];
+    const pick = f => { contarUso(f); fechar(); porcaoSheet(f, { onOk: g => onPick(f, g) }); };
+    const modoBusca = () => {
+      corpo.innerHTML = `<input class="search" id="eaQ" placeholder="Buscar alimento ou prato (ex.: arroz cozido)" autocomplete="off" enterkeyhint="search"><div id="eaRes" style="margin-top:8px"></div>`;
+      const rec = JSON.parse(localStorage.getItem('recAlim') || '[]');
+      atuais = rec; $('#eaRes', corpo).innerHTML = rec.length ? '<h2 style="margin-top:4px">Recentes</h2>' + lista(rec) : '<div class="empty small">Digite para buscar na base TACO/IBGE (≈2.500 alimentos), nos seus pratos, nos seus alimentos e nos rótulos da despensa.</div>';
+      let tm; $('#eaQ', corpo).oninput = e => { clearTimeout(tm); tm = setTimeout(async () => { const q = e.target.value; if (!q.trim()) return modoBusca(); $('#eaRes', corpo).innerHTML = '<span class="spin"></span>'; atuais = await buscarAlimentos(q); $('#eaRes', corpo).innerHTML = lista(atuais); }, 180); };
+      setTimeout(() => $('#eaQ', corpo)?.focus(), 50);
+    };
+    corpo.onclick = e => { const x = e.target.closest('[data-pick]'); if (x) pick(atuais[+x.dataset.pick]); };
+    const modos = {
+      busca: modoBusca,
+      foto: () => { corpo.innerHTML = `<p class="small mute">Fotografe o prato de cima, inteiro, com boa luz. A IA identifica os alimentos e estima as gramas; você confere antes de salvar. Estimar peso por foto tem erro grande — se puder, pese.</p><button class="btn" style="width:100%" id="eaF">📷 Tirar / escolher foto</button><div id="eaL" class="small" style="margin-top:8px"></div>`;
+        $('#eaF', corpo).onclick = async () => { const fs = await obterFotos({ titulo: 'Foto do prato', max: 2, botao: 'Analisar' }); if (!fs.length) return; const L = $('#eaL', corpo); L.innerHTML = '<span class="spin"></span> Analisando o prato…'; try { const urls = await Promise.all(fs.map(f => comprimir(f, 1280, 0.8))); const r = await gemini(P_PRATO, urls, { tarefa: 'prato-foto' }); fechar(); revisarIA(r, onVarios || (its => its.forEach(i => onPick(i, i.g)))); } catch (er) { L.innerHTML = '⚠️ ' + esc(er.message); } }; },
+      texto: () => { corpo.innerHTML = `<p class="small mute">Descreva o que comeu, com quantidades se souber (ex.: “2 colheres de arroz, 1 concha de feijão, bife de patinho médio e salada”).</p><textarea id="eaT" class="search" rows="4"></textarea><button class="btn" style="width:100%;margin-top:8px" id="eaGo">Analisar</button><div id="eaL" class="small" style="margin-top:8px"></div>`;
+        $('#eaGo', corpo).onclick = async () => { const t = $('#eaT', corpo).value.trim(); if (!t) return; const L = $('#eaL', corpo); L.innerHTML = '<span class="spin"></span> Analisando…'; try { const r = await gemini(P_PRATO + '\n\nNão há foto: use esta descrição do usuário e medidas caseiras usuais no Brasil para estimar as gramas: ' + t, [], { tarefa: 'prato-texto' }); fechar(); revisarIA(r, onVarios || (its => its.forEach(i => onPick(i, i.g)))); } catch (er) { L.innerHTML = '⚠️ ' + esc(er.message); } }; },
+      rotulo: () => { fechar(); novoAlimento({ porFoto: true, onSalvo: f => porcaoSheet(f, { onOk: g => onPick(f, g) }) }); },
+      manual: () => { fechar(); novoAlimento({ onSalvo: f => porcaoSheet(f, { onOk: g => onPick(f, g) }) }); }
+    };
+    $('#ea', b).onclick = e => { const x = e.target.closest('button'); if (!x) return; b.querySelectorAll('#ea button').forEach(y => y.classList.toggle('on', y === x)); modos[x.dataset.v](); };
+    modoBusca();
+  });
+  return close;
+}
+const P_PRATO = `Você analisa refeições brasileiras (caseiras ou de restaurante) por foto ou descrição. Identifique cada alimento e estime a quantidade consumida em gramas (ou ml para bebidas). Responda SOMENTE JSON:
+{"itens": [{"nome": "nome claro em português, ex.: Arroz branco cozido", "busca": "2 a 4 palavras para achar na tabela TACO/IBGE, ex.: arroz tipo 1 cozido", "gramas": número, "confianca": "alta|media|baixa", "kcal100": kcal por 100 g, "prot100": g, "carb100": g, "gord100": g}], "obs": "observação curta, ex.: óleo/molho não visível; porção difícil de estimar"}
+Regras: não invente alimentos que não aparecem. Estime gramas pelo tamanho do prato, talheres e porções usuais. Os valores por 100 g são estimativas de referência (TACO/IBGE) para o alimento preparado. Se não houver comida, responda {"erro": "motivo"}.`;
+// Revisão do resultado da IA: liga cada item a um alimento da base (pode trocar) e confere gramas
+async function revisarIA(r, onOk) {
+  if (r.erro) { toast('⚠️ ' + r.erro, 4000); return; }
+  await base();
+  const its = await Promise.all((r.itens || []).map(async x => {
+    const cand = (await buscarAlimentos(x.busca || x.nome, { soBase: true, max: 1 }))[0] || (await buscarAlimentos(x.busca || x.nome, { soBase: true, parcial: true, max: 1 }))[0];
+    const ia = { ref: 'ia', nome: x.nome, fonte: 'Estimativa da IA', ia: true, p100: { kcal: num(x.kcal100), prot: num(x.prot100), carb: num(x.carb100), gord: num(x.gord100) } };
+    return { x, f: cand || ia, ia, g: num(x.gramas) || 100, on: true };
+  }));
+  if (!its.length) { toast('A IA não encontrou alimentos.'); return; }
+  sheet('Conferir a refeição', `<p class="small mute" style="margin-top:0">${r.obs ? esc(r.obs) + ' · ' : ''}Toque no nome da tabela para trocar. Ajuste as gramas.</p><div id="rv"></div><div id="rvT" class="small" style="margin:6px 0"></div><button class="btn" style="width:100%" id="ok">Adicionar marcados</button>`, (b, close) => {
+    const des = () => {
+      $('#rv', b).innerHTML = its.map((i, n) => `<div class="card" style="padding:9px"><div class="row"><input type="checkbox" data-on="${n}" ${i.on ? 'checked' : ''}><b class="grow">${esc(i.x.nome)}</b><span class="badge ${i.x.confianca === 'alta' ? 'b-grn' : i.x.confianca === 'baixa' ? 'b-red' : 'b-amb'}">${esc(i.x.confianca || '?')}</span></div>
+        <div class="small" style="margin:4px 0"><a href="#" data-troca="${n}">${i.f.ia ? '🤖 estimativa da IA' : '📗 ' + esc(i.f.nome)}</a></div>
+        <div class="row"><div class="step sm"><button type="button" data-dg="${n}" data-v="-10">−</button><input data-gi="${n}" inputmode="decimal" value="${fmtN(i.g, 0).replace('.', '')}"><button type="button" data-dg="${n}" data-v="10">+</button></div><span class="small">g</span><span class="grow"></span><b>${fmtN(kcalDe({ g: i.g, p100: i.f.p100 }), 0)} kcal</b></div></div>`).join('');
+      const t = soma(its.filter(i => i.on).map(i => ({ g: i.g, p100: i.f.p100 })));
+      $('#rvT', b).innerHTML = `Total: <b>${fmtN(t.n.kcal, 0)} kcal</b> · P ${fmtN(t.n.prot, 0)} g · C ${fmtN(t.n.carb, 0)} g · G ${fmtN(t.n.gord, 0)} g`;
+    };
+    b.addEventListener('click', e => {
+      const tr = e.target.closest('[data-troca]'), dg = e.target.closest('[data-dg]'), on = e.target.closest('[data-on]');
+      if (tr) { e.preventDefault(); const i = its[+tr.dataset.troca]; trocarAlimento(i, des); }
+      if (dg) { const i = its[+dg.dataset.dg]; i.g = Math.max(0, i.g + +dg.dataset.v); des(); }
+      if (on) { its[+on.dataset.on].on = on.checked; des(); }
+    });
+    b.addEventListener('change', e => { const gi = e.target.closest('[data-gi]'); if (gi) { its[+gi.dataset.gi].g = num(gi.value) || 0; des(); } });
+    $('#ok', b).onclick = () => { const sel = its.filter(i => i.on && i.g > 0).map(i => ({ ...i.f, g: i.g, ia: i.f.ia || undefined })); close(); onOk(sel); };
+    des();
+  });
+}
+function trocarAlimento(i, depois) {
+  sheet('Trocar alimento', `<input class="search" id="tq" value="${esc(i.x.busca || i.x.nome)}"><div id="tr" style="margin-top:8px"></div>`, (b, close) => {
+    let res = [];
+    const busca = async () => { res = [i.ia, ...(await buscarAlimentos($('#tq', b).value, { parcial: true, max: 25 }))]; $('#tr', b).innerHTML = `<div class="list">${res.map((f, n) => `<div class="it" data-n="${n}"><div class="grow"><div>${f.ia ? '🤖 Manter estimativa da IA' : esc(f.nome)}</div><div class="m">${esc(f.fonte || '')}</div></div><span class="small">${fmtN(f.p100?.kcal, 0)} kcal/100g</span></div>`).join('')}</div>`; };
+    let tm; $('#tq', b).oninput = () => { clearTimeout(tm); tm = setTimeout(busca, 200); };
+    $('#tr', b).onclick = e => { const x = e.target.closest('[data-n]'); if (x) { i.f = res[+x.dataset.n]; close(); depois(); } };
+    busca();
+  });
+}
+const P_ROTULO = `Leia a tabela nutricional desta embalagem brasileira. Responda SOMENTE JSON:
+{"nome": "nome genérico do produto", "marca": "", "porcao": porção em g ou ml, "base": "g ou ml", "kcal": por 100, "carb": g/100, "acucares": g/100, "prot": g/100, "gord": g/100, "gordSat": g/100, "fibra": g/100, "sodio": mg/100}
+Regras: NÃO invente. Use a coluna "100 g"/"100 ml"; se só houver a da porção, converta (valor ÷ porção × 100). Ilegível = null.`;
+function novoAlimento({ porFoto = false, onSalvo, a = null } = {}) {
+  const n = a?.p100 || {};
+  const nut = { kcal: n.kcal, carb: n.carb, acucares: n.acucar, prot: n.prot, gord: n.gord, gordSat: n.sat, fibra: n.fibra, sodio: n.na, porcao: a?.porcao, base: a?.base || 'g' };
+  sheet(a ? 'Editar alimento' : 'Novo alimento', `<button class="btn sec" style="width:100%;margin-bottom:10px" id="foto">📷 Ler tabela nutricional por foto</button><div id="lendo" class="small mute hide"></div>
+    <div class="two"><label class="f"><span>Nome *</span><input id="nome" value="${esc(a?.nome || '')}"></label><label class="f"><span>Marca</span><input id="marca" value="${esc(a?.marca || '')}"></label></div>
+    ${blocoNutri(nut)}<button class="btn" style="width:100%" id="ok">Salvar alimento</button>${a ? '<button class="btn red" style="width:100%;margin-top:8px" id="del">Apagar</button>' : ''}`, (b, close) => {
+    montarNutri(b); b.querySelector('details')?.setAttribute('open', '');
+    const lerFoto = async () => { const fs = await obterFotos({ titulo: 'Tabela nutricional', max: 2, botao: 'Ler' }); if (!fs.length) return; const L = $('#lendo', b); L.classList.remove('hide'); L.innerHTML = '<span class="spin"></span> Lendo…'; try { const r = await gemini(P_ROTULO, await Promise.all(fs.map(f => comprimir(f, 1400, 0.8))), { tarefa: 'rotulo' }); if (r.nome) $('#nome', b).value = r.nome; if (r.marca) $('#marca', b).value = r.marca; preencherNutri(b, r); L.innerHTML = '✅ Confira os valores.'; } catch (e) { L.innerHTML = '⚠️ ' + esc(e.message); } };
+    $('#foto', b).onclick = lerFoto;
+    $('#ok', b).onclick = async () => {
+      const nome = $('#nome', b).value.trim(); const x = lerNutri(b); if (!nome || !x || x.kcal == null) { toast('Informe o nome e ao menos a energia (kcal)'); return; }
+      const dados = { nome, marca: $('#marca', b).value.trim(), porcao: x.porcao ?? null, base: x.base || 'g', fonte: 'Meus alimentos (rótulo)', p100: { kcal: x.kcal, prot: x.prot ?? null, carb: x.carb ?? null, gord: x.gord ?? null, fibra: x.fibra ?? null, sat: x.gordSat ?? null, acucar: x.acucares ?? null, na: x.sodio ?? null } };
+      const id = a?.id || await DB.add('alimentos', dados); if (a) await DB.set('alimentos', a.id, dados);
+      close(); toast('Alimento salvo'); onSalvo?.(alimMeu({ id, ...dados }));
+    };
+    $('#del', b) && ($('#del', b).onclick = e => duploToque(e.target, async () => { await DB.del('alimentos', a.id); close(); }));
+    if (porFoto) lerFoto();
+  });
+}
+
+// ---- Diário: adicionar, editar, opções da refeição ----
+const paraItem = (f, g, refeicao) => ({ id: uid(), ref: f.ref, nome: f.nome, fonte: f.fonte || '', g: Math.round(g * 10) / 10, p100: Object.fromEntries(NK.map(k => [k, f.p100?.[k] ?? null])), refeicao, ...(f.ia ? { ia: true } : {}) });
+async function addDiario(novos, pessoa = pessoaAtual(), data = dataAtual()) {
+  const itens = [...itensDiario(pessoa, data), ...novos];
+  await salvarDia('diario', { itens }, pessoa, data); toast(`${novos.length > 1 ? novos.length + ' itens adicionados' : 'Adicionado'}`);
+}
+function adicionarNaRefeicao(ref) {
+  escolherAlimento({ titulo: `${REFEICOES.find(r => r[0] === ref)?.[2] || ''} ${nomeRef(ref)}`, onPick: (f, g) => addDiario([paraItem(f, g, ref)]), onVarios: its => addDiario(its.map(i => paraItem(i, i.g, ref))) });
+}
+function editarItemDiario(n) {
+  const itens = [...itensDiario(pessoaAtual(), dataAtual())], x = itens[n]; if (!x) return;
+  porcaoSheet({ ...x, prato: String(x.ref || '').startsWith('prato:') && S.data.pratos.some(p => 'prato:' + p.id === x.ref) }, { g: x.g, botao: 'Salvar', refeicao: x.refeicao, onOk: async (g, ref) => { itens[n] = { ...x, g, refeicao: ref || x.refeicao }; await salvarDia('diario', { itens }); }, onRemover: async () => { itens.splice(n, 1); await salvarDia('diario', { itens }); } });
+}
+function menuRefeicao(ref) {
+  const its = itensDiario(pessoaAtual(), dataAtual()).filter(x => x.refeicao === ref);
+  const ontem = itensDiario(pessoaAtual(), deslocarData(dataAtual(), -1)).filter(x => x.refeicao === ref);
+  sheet(nomeRef(ref), `<div class="list">
+    <button class="btn sec" style="width:100%;margin-bottom:6px" id="rep" ${ontem.length ? '' : 'disabled'}>🔁 Repetir a refeição do dia anterior${ontem.length ? ` (${ontem.length} itens)` : ''}</button>
+    <button class="btn sec" style="width:100%;margin-bottom:6px" id="pr" ${its.length ? '' : 'disabled'}>⭐ Salvar esta refeição como prato</button>
+    <button class="btn red" style="width:100%" id="lp" ${its.length ? '' : 'disabled'}>Limpar esta refeição</button></div>`, (b, close) => {
+    $('#rep', b).onclick = async () => { close(); await addDiario(ontem.map(x => ({ ...x, id: uid() }))); };
+    $('#pr', b).onclick = () => { close(); editarPrato({ nome: '', cats: [SLOT_CAT[ref][0]], porcoes: 1, itens: its.map(x => ({ ref: x.ref, nome: x.nome, fonte: x.fonte, g: x.g, p100: x.p100 })) }); };
+    $('#lp', b).onclick = e => duploToque(e.target, async () => { await salvarDia('diario', { itens: itensDiario(pessoaAtual(), dataAtual()).filter(x => x.refeicao !== ref) }); close(); });
+  });
+}
+
+// ---- Pratos (opções do cardápio) ----
+function editarPrato(pr = null) {
+  const novo = !pr?.id; pr = structuredClone(pr || { nome: '', cats: [], porcoes: 1, itens: [] }); pr.itens ||= []; pr.cats ||= [];
+  sheet(novo ? 'Novo prato' : 'Editar prato', `<label class="f"><span>Nome *</span><input id="pn" value="${esc(pr.nome)}" placeholder="ex.: Arroz, feijão e patinho grelhado"></label>
+    <span class="small mute">Serve para</span><div class="chips" id="pc">${CATP.map(([k, n, ic]) => `<button type="button" class="chip ${pr.cats.includes(k) ? 'on' : ''}" data-c="${k}">${ic} ${n}</button>`).join('')}</div>
+    <h2>Ingredientes (como servidos)</h2><div id="pi"></div><button class="btn ghost" style="width:100%" id="pa">＋ Ingrediente</button>
+    <label class="f" style="margin-top:8px"><span>Rende quantas porções? (os ingredientes acima são do total)</span><input id="pp" inputmode="decimal" value="${esc(pr.porcoes ?? 1)}"></label>
+    <div id="pt" class="card" style="background:var(--pril)"></div>
+    <label class="f"><span>Observações</span><input id="po" value="${esc(pr.obs || '')}"></label>
+    <button class="btn" style="width:100%" id="ok">Salvar prato</button>
+    ${novo ? '' : '<div class="row" style="margin-top:8px"><button class="btn sec grow" id="dup">Duplicar</button><button class="btn red" id="del">Apagar</button></div>'}
+    <p class="small mute">Dica: use alimentos já preparados da base (ex.: “Arroz, tipo 1, cozido”, “Patinho, grelhado”). Para receitas, lance os ingredientes crus da receita toda e informe quantas porções rende.</p>`, (b, close) => {
+    const des = () => {
+      $('#pi', b).innerHTML = pr.itens.length ? pr.itens.map((i, n) => `<div class="ali"><div class="grow"><div>${esc(i.nome)}</div><div class="small mute">${esc(i.fonte || '')}</div></div><input class="inp" data-gi="${n}" inputmode="decimal" style="width:70px;text-align:right" value="${fmtN(i.g, 1).replace('.', '')}"><span class="small">g</span><span class="small" style="width:62px;text-align:right">${fmtN(kcalDe(i), 0)} kcal</span><button class="x" data-rm="${n}">✕</button></div>`).join('') : '<div class="empty small">Sem ingredientes.</div>';
+      pr.porcoes = num($('#pp', b).value) || 1; const t = totPrato(pr);
+      $('#pt', b).innerHTML = `<b>Por porção</b> (${fmtN(t.g, 0)} g): <b>${fmtN(t.porcao.kcal, 0)} kcal</b> · P ${fmtN(t.porcao.prot, 1)} g · C ${fmtN(t.porcao.carb, 1)} g · G ${fmtN(t.porcao.gord, 1)} g · Fibra ${fmtN(t.porcao.fibra, 1)} g`;
+    };
+    $('#pc', b).onclick = e => { const x = e.target.closest('[data-c]'); if (!x) return; const k = x.dataset.c; pr.cats = pr.cats.includes(k) ? pr.cats.filter(c => c !== k) : [...pr.cats, k]; x.classList.toggle('on'); };
+    $('#pi', b).addEventListener('change', e => { const gi = e.target.closest('[data-gi]'); if (gi) { pr.itens[+gi.dataset.gi].g = num(gi.value.replace(/\./g, '')) || 0; des(); } });
+    $('#pi', b).onclick = e => { const r = e.target.closest('[data-rm]'); if (r) { pr.itens.splice(+r.dataset.rm, 1); des(); } };
+    $('#pp', b).oninput = des;
+    $('#pa', b).onclick = () => escolherAlimento({ titulo: 'Ingrediente', comFoto: true, onPick: (f, g) => { pr.itens.push({ ref: f.ref, nome: f.nome, fonte: f.fonte, g, p100: f.p100 }); des(); }, onVarios: its => { its.forEach(i => pr.itens.push({ ref: i.ref, nome: i.nome, fonte: i.fonte, g: i.g, p100: i.p100 })); des(); } });
+    $('#ok', b).onclick = async () => {
+      pr.nome = $('#pn', b).value.trim(); if (!pr.nome) { toast('Dê um nome ao prato'); return; } if (!pr.itens.length) { toast('Adicione ao menos um ingrediente'); return; }
+      const dados = { nome: pr.nome, cats: pr.cats.length ? pr.cats : ['almoco'], porcoes: num($('#pp', b).value) || 1, obs: $('#po', b).value.trim(), itens: pr.itens };
+      if (novo) await DB.add('pratos', dados); else await DB.set('pratos', pr.id, dados, false); close(); toast('Prato salvo');
+    };
+    $('#dup', b) && ($('#dup', b).onclick = () => { close(); editarPrato({ ...pr, id: null, nome: pr.nome + ' (cópia)' }); });
+    $('#del', b) && ($('#del', b).onclick = e => duploToque(e.target, async () => { await DB.del('pratos', pr.id); close(); }));
+    des();
+  });
+}
+
+// ---- Cardápio do dia ----
+function escolherOpcao(slot) {
+  let todas = false;
+  sheet(`Opções — ${nomeRef(slot)}`, `<input class="search" id="oq" placeholder="Filtrar…"><label class="small row" style="margin:6px 2px"><input type="checkbox" id="ot"> mostrar pratos de todas as categorias</label><div id="ol"></div><button class="btn ghost" style="width:100%;margin-top:6px" id="on">＋ Cadastrar novo prato</button>`, (b, close) => {
+    const des = () => {
+      const q = norm($('#oq', b).value);
+      const ps = S.data.pratos.filter(p => (todas || (p.cats || []).some(c => SLOT_CAT[slot].includes(c))) && (!q || norm(p.nome).includes(q))).sort((a, c) => a.nome.localeCompare(c.nome));
+      $('#ol', b).innerHTML = ps.length ? `<div class="list">${ps.map(p => { const t = totPrato(p); return `<div class="it" data-id="${p.id}"><div class="grow"><div class="t" style="font-weight:500">${esc(p.nome)}</div><div class="m">${fmtN(t.g, 0)} g · P ${fmtN(t.porcao.prot, 0)} · C ${fmtN(t.porcao.carb, 0)} · G ${fmtN(t.porcao.gord, 0)}</div></div><b>${fmtN(t.porcao.kcal, 0)} kcal</b></div>`; }).join('')}</div>` : '<div class="empty small">Nenhum prato para esta refeição. Marque “todas as categorias” ou cadastre um.</div>';
+    };
+    $('#oq', b).oninput = des; $('#ot', b).onchange = e => { todas = e.target.checked; des(); };
+    $('#ol', b).onclick = async e => { const x = e.target.closest('[data-id]'); if (!x) return; const p = S.data.pratos.find(y => y.id === x.dataset.id); const t = totPrato(p); const c = docDia('cardapio'), slots = structuredClone(c?.slots || {}); (slots[slot] ||= []).push({ pratoId: p.id, nome: p.nome, mult: 1, g: t.g, p100: t.p100 }); await salvarDia('cardapio', { slots }); close(); };
+    $('#on', b).onclick = () => { close(); editarPrato({ nome: '', cats: [SLOT_CAT[slot][0]], porcoes: 1, itens: [] }); };
+    des();
+  });
+}
+function editarSlot(slot, n) {
+  const c = docDia('cardapio'), slots = structuredClone(c?.slots || {}), x = slots[slot]?.[n]; if (!x) return;
+  sheet(esc(x.nome), `<label class="f"><span>Porções</span><div class="step"><button type="button" data-d="-0.5">−</button><input id="m" inputmode="decimal" value="${fmtN(x.mult, 2)}"><button type="button" data-d="0.5">+</button></div></label>
+    <div class="row"><button class="btn grow" id="ok">Salvar</button><button class="btn sec" id="ed">Editar prato</button><button class="btn red" id="rm">Remover</button></div>`, (b, close) => {
+    b.addEventListener('click', e => { const d = e.target.closest('[data-d]'); if (d) $('#m', b).value = fmtN(Math.max(0.5, (num($('#m', b).value) || 1) + +d.dataset.d), 2); });
+    $('#ok', b).onclick = async () => { x.mult = num($('#m', b).value) || 1; await salvarDia('cardapio', { slots }); close(); };
+    $('#ed', b).onclick = () => { const p = S.data.pratos.find(y => y.id === x.pratoId); close(); if (p) editarPrato(p); else toast('Prato apagado — só a cópia ficou no cardápio'); };
+    $('#rm', b).onclick = async () => { slots[slot].splice(n, 1); await salvarDia('cardapio', { slots }); close(); };
+  });
+}
+async function lancarCardapio() {
+  const c = docDia('cardapio'); const slots = c?.slots || {};
+  const novos = Object.entries(slots).flatMap(([k, xs]) => xs.map(x => { const i = itemDoSlot(x); return paraItem({ ref: i.ref || 'prato:' + x.pratoId, nome: x.mult !== 1 ? `${i.nome} (×${fmtN(x.mult, 2)})` : i.nome, fonte: 'Cardápio', p100: i.p100 }, i.g, k); }));
+  if (!novos.length) { toast('Cardápio vazio'); return; }
+  const ja = itensDiario(pessoaAtual(), dataAtual()).length;
+  if (ja && !confirm(`O diário deste dia já tem ${ja} itens. Acrescentar o cardápio mesmo assim?`)) return;
+  await addDiario(novos); S.ui.fModo = 'diario'; render();
+}
+function copiarCardapio() {
+  sheet('Copiar cardápio', `<label class="f"><span>Copiar o cardápio do dia</span><input type="date" id="cd" value="${deslocarData(dataAtual(), -1)}"></label><p class="small mute">para ${fmtData(dataAtual())} (substitui o atual).</p><button class="btn" style="width:100%" id="ok">Copiar</button><div id="cr" class="small"></div>`, (b, close) => {
+    $('#ok', b).onclick = async () => { const d = $('#cd', b).value; const id = idDia(pessoaAtual(), d); const src = S.data.cardapio.find(x => x.id === id) || await DB.get('cardapio', id); if (!src || !Object.values(src.slots || {}).flat().length) { $('#cr', b).textContent = 'Não há cardápio nesse dia.'; return; } await salvarDia('cardapio', { slots: src.slots }); close(); toast('Cardápio copiado'); };
+  });
+}
+
+// ---- Contexto para o assistente ----
+async function contextoCasaCompleto() {
+  const ctx = JSON.parse(contextoCasa());
+  try { const B = await base(); ctx.fatoresCoccaoReferencia = { fonte: B.FONTE_FATORES, fatores: B.FCY }; } catch { }
+  const hoje = iso(new Date());
+  ctx.alimentacaoHoje = S.data.perfis.map(p => { const its = itensDiario(p.id, hoje), t = soma(its); const card = S.data.cardapio.find(x => x.id === idDia(p.id, hoje)); return { pessoa: p.nome, metas: p.metas, tmbEstimada: tmbDe(p), consumidoHoje: { kcal: Math.round(t.n.kcal || 0), prot: Math.round(t.n.prot || 0), carb: Math.round(t.n.carb || 0), gord: Math.round(t.n.gord || 0) }, itensHoje: its.map(i => `${nomeRef(i.refeicao)}: ${i.nome} ${Math.round(i.g)} g`), cardapioHoje: card ? Object.entries(card.slots || {}).map(([k, xs]) => `${nomeRef(k)}: ${xs.map(x => x.nome + (x.mult !== 1 ? ' ×' + x.mult : '')).join(', ')}`) : [] }; });
+  ctx.pratosCadastrados = S.data.pratos.map(p => { const t = totPrato(p); return { nome: p.nome, categorias: p.cats, porcao_g: Math.round(t.g), kcal: Math.round(t.porcao.kcal || 0), prot: Math.round(t.porcao.prot || 0), carb: Math.round(t.porcao.carb || 0), gord: Math.round(t.porcao.gord || 0) }; });
+  return JSON.stringify(ctx);
 }
